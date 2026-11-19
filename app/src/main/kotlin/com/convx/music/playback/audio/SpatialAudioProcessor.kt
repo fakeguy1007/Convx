@@ -26,6 +26,7 @@ import kotlin.math.PI
  */
 @UnstableApi
 class SpatialAudioProcessor : BaseAudioProcessor() {
+val orbitProcessor = OrbitAudioProcessor()
 
     @Volatile
     var enabled: Boolean = false

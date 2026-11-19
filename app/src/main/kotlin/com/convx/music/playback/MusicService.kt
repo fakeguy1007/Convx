@@ -167,6 +167,9 @@ import com.convx.music.constants.SimilarContent
 import com.convx.music.constants.SkipSilenceInstantKey
 import com.convx.music.constants.BitPerfectKey
 import com.convx.music.constants.SpatialAudioKey
+import com.convx.music.constants.OrbitEnabledKey
+import com.convx.music.constants.OrbitSpeedKey
+import com.convx.music.constants.OrbitDepthKey
 import com.convx.music.constants.VocalSuppressionKey
 import com.convx.music.constants.SkipSilenceKey
 import com.convx.music.constants.IpVersionKey
@@ -218,6 +221,7 @@ import com.convx.music.playback.audio.DjMixTier
 import com.convx.music.playback.audio.LosslessStallWatchdogAudioProcessor
 import com.convx.music.playback.audio.SilenceDetectorAudioProcessor
 import com.convx.music.playback.audio.SpatialAudioProcessor
+import com.convx.music.playback.audio.OrbitAudioProcessor
 import com.convx.music.playback.audio.VocalSuppressionAudioProcessor
 import com.convx.music.playback.queues.EmptyQueue
 import com.convx.music.playback.queues.Queue
@@ -413,6 +417,9 @@ class MusicService :
     private var cachedBitPerfect = false
     private var cachedOffloadEnabled = false
     private var cachedSpatialAudio = false
+    private var cachedOrbitEnabled = false
+    private var cachedOrbitSpeed = 0.10f
+    private var cachedOrbitDepth = 0.65f
     private var cachedVocalSuppression = 0f
 
     private var crossfade: CrossfadeController? = null
@@ -521,6 +528,7 @@ class MusicService :
 
     // Lets the UI match its artwork fade to the audio fade; zero selects the default.
     private val _crossfadeDurationMs = MutableStateFlow(0L)
+private val playerOrbitProcessors = HashMap<Player, OrbitAudioProcessor>()
     val crossfadeDurationMs = _crossfadeDurationMs.asStateFlow()
 
     private val playerSilenceProcessors = HashMap<Player, SilenceDetectorAudioProcessor>()
@@ -1426,17 +1434,26 @@ class MusicService :
         val djDelay = DelayAudioProcessor()
         val djAmbience = DjAmbienceAudioProcessor()
         val spatialProcessor = SpatialAudioProcessor()
+val orbitProcessor = OrbitAudioProcessor()
         val vocalSuppressionProcessor = VocalSuppressionAudioProcessor()
         // Use cached preferences; reading DataStore here could stall player creation during crossfade.
         silenceProcessor.instantModeEnabled = cachedSkipSilence && cachedSkipSilenceInstant && !roomPlaybackBridge.jamActive.value
         spatialProcessor.enabled = cachedSpatialAudio && !cachedBitPerfect
+        orbitProcessor.settings = OrbitAudioProcessor.Settings(
+            enabled = cachedOrbitEnabled && !cachedBitPerfect,
+            speedHz = cachedOrbitSpeed,
+            depth = cachedOrbitDepth,
+        )
+    }
+}
+        )
         vocalSuppressionProcessor.amount = if (cachedBitPerfect) 0f else cachedVocalSuppression
 
         val player = ExoPlayer.Builder(this)
             .setMediaSourceFactory(streamResolver.createMediaSourceFactory())
             .setRenderersFactory(
                 streamResolver.createRenderersFactory(
-                    eqProcessor, silenceProcessor, stallWatchdog, bpmAnalyzer, spatialProcessor, vocalSuppressionProcessor,
+                    eqProcessor, silenceProcessor, stallWatchdog, bpmAnalyzer, spatialProcessor, orbitProcessor, vocalSuppressionProcessor,
                     djFilter, djTail, djDelay, djAmbience, analysisOnly,
                 )
             )
@@ -1464,6 +1481,7 @@ class MusicService :
             .setDeviceVolumeControlEnabled(true)
             .build()
 
+playerOrbitProcessors[player] = orbitProcessor
         createdPlayer = player
         if (!analysisOnly) {
             playerSilenceProcessors[player] = silenceProcessor
@@ -2498,6 +2516,16 @@ class MusicService :
             val on = cachedSpatialAudio && !cachedBitPerfect
             playerSpatialProcessors.values.forEach { it.enabled = on }
         }
+fun applyOrbit() {
+    val on = cachedOrbitEnabled && !cachedBitPerfect
+    playerOrbitProcessors.values.forEach {
+        it.settings = OrbitAudioProcessor.Settings(
+            enabled = on,
+            speedHz = cachedOrbitSpeed,
+            depth = cachedOrbitDepth,
+        )
+    }
+}
 
         fun applyVocalSuppression() {
             val amount = if (cachedBitPerfect) 0f else cachedVocalSuppression
@@ -3812,6 +3840,7 @@ class MusicService :
             stallWatchdog: LosslessStallWatchdogAudioProcessor,
             bpmAnalyzer: TrackAnalyzerAudioProcessor,
             spatialProcessor: SpatialAudioProcessor,
+    orbitProcessor: OrbitAudioProcessor,
             vocalSuppressionProcessor: VocalSuppressionAudioProcessor,
             djFilter: DjFilterAudioProcessor,
             djTail: DjTailAudioProcessor,
@@ -3840,6 +3869,7 @@ class MusicService :
                                 // untouched mix, before the DJ chain so a transition's own
                                 // low end isn't fed back in by the widener's crossfeed.
                                 spatialProcessor,
+orbitProcessor,
                                 vocalSuppressionProcessor,
                                 djFilter,
                                 djTail,
