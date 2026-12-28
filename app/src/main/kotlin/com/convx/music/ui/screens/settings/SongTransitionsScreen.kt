@@ -29,6 +29,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.convx.music.R
+import com.convx.music.constants.AppleCrossfadeKey
 import com.convx.music.constants.AutoDjMixingEnabledKey
 import com.convx.music.constants.CreativeTransitionsEnabledKey
 import com.convx.music.constants.CrossfadeDurationKey
@@ -73,6 +74,7 @@ private const val MaxFadeSeconds = 12f
 fun SongTransitionsScreen(navController: NavController) {
     val (enabled, onEnabledChange) = rememberPreference(CrossfadeEnabledKey, defaultValue = false)
     val (autoMix, onAutoMixChange) = rememberPreference(AutoDjMixingEnabledKey, defaultValue = false)
+    val (apple, onAppleChange) = rememberPreference(AppleCrossfadeKey, defaultValue = false)
     val (duration, onDurationChange) = rememberPreference(CrossfadeDurationKey, defaultValue = 5f)
     val (creative, onCreativeChange) = rememberPreference(CreativeTransitionsEnabledKey, defaultValue = false)
     val (bitPerfect) = rememberPreference(BitPerfectKey, false)
@@ -81,6 +83,7 @@ fun SongTransitionsScreen(navController: NavController) {
     var showReverbDialog by rememberSaveable { mutableStateOf(false) }
     var showDelayDialog by rememberSaveable { mutableStateOf(false) }
     val transitionsAvailable = enabled && !bitPerfect
+    val autoMixActive = autoMix && !apple
     val context = androidx.compose.ui.platform.LocalContext.current
     val database = com.convx.music.LocalDatabase.current.get()
     val analysis by LibraryAnalysis.progress.collectAsStateWithLifecycle()
@@ -234,9 +237,19 @@ fun SongTransitionsScreen(navController: NavController) {
                             title = { Text(stringResource(R.string.transition_automix)) },
                             description = { Text(stringResource(R.string.transition_automix_desc)) },
                             enabled = transitionsAvailable,
-                            trailingContent = { if (transitionsAvailable && autoMix) CheckMark() else Spacer(Modifier.size(24.dp)) },
+                            trailingContent = { if (transitionsAvailable && autoMixActive) CheckMark() else Spacer(Modifier.size(24.dp)) },
                             onClick = if (transitionsAvailable) {
-                                { onAutoMixChange(true) }
+                                { onAppleChange(false); onAutoMixChange(true) }
+                            } else null,
+                        ),
+                        IosSettingsItem(
+                            icon = painterResource(R.drawable.ic_queue_crossfade),
+                            title = { Text(stringResource(R.string.transition_apple)) },
+                            description = { Text(stringResource(R.string.transition_apple_desc)) },
+                            enabled = transitionsAvailable,
+                            trailingContent = { if (transitionsAvailable && apple) CheckMark() else Spacer(Modifier.size(24.dp)) },
+                            onClick = if (transitionsAvailable) {
+                                { onAutoMixChange(false); onAppleChange(true) }
                             } else null,
                         ),
                         IosSettingsItem(
@@ -244,15 +257,15 @@ fun SongTransitionsScreen(navController: NavController) {
                             title = { Text(stringResource(R.string.crossfade)) },
                             description = { Text(stringResource(R.string.transition_crossfade_desc)) },
                             enabled = transitionsAvailable,
-                            trailingContent = { if (transitionsAvailable && !autoMix) CheckMark() else Spacer(Modifier.size(24.dp)) },
+                            trailingContent = { if (transitionsAvailable && !autoMixActive && !apple) CheckMark() else Spacer(Modifier.size(24.dp)) },
                             onClick = if (transitionsAvailable) {
-                                { onAutoMixChange(false) }
+                                { onAppleChange(false); onAutoMixChange(false) }
                             } else null,
                         ),
                     ),
                 )
 
-                if (transitionsAvailable && autoMix) {
+                if (transitionsAvailable && autoMixActive) {
                     Spacer(Modifier.height(16.dp))
                     IosSettingsGroup(
                         items = listOf(
@@ -401,7 +414,7 @@ fun SongTransitionsScreen(navController: NavController) {
                     }
                 }
 
-                if (transitionsAvailable && !autoMix) {
+                if (transitionsAvailable && !autoMixActive) {
                     Spacer(Modifier.height(16.dp))
                     val seconds = duration.coerceIn(MinFadeSeconds, MaxFadeSeconds)
                     IosSettingsGroup(

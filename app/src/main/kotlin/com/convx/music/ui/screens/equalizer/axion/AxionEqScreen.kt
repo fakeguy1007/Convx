@@ -44,8 +44,16 @@ import kotlin.math.abs
 import racra.compose.smooth_corner_rect_library.AbsoluteSmoothCornerShape
 import com.convx.music.ui.component.ScreenPage
 import com.convx.music.constants.BitPerfectKey
+import com.convx.music.constants.PanSpaceAmountKey
+import com.convx.music.constants.PanSpaceModeKey
+import com.convx.music.constants.PanSpaceRateKey
+import com.convx.music.constants.PanSpaceReverbKey
 import com.convx.music.constants.SpatialAudioKey
+import com.convx.music.playback.audio.PanSpaceEngine
+import com.convx.music.playback.audio.PanSpaceMode
+import com.convx.music.utils.rememberEnumPreference
 import com.convx.music.utils.rememberPreference
+import kotlin.math.roundToInt
 import com.convx.music.eq.data.ParametricEQBand
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
@@ -69,6 +77,10 @@ fun AxionEqScreen(
     val preamp by viewModel.preamp.collectAsStateWithLifecycle()
     val (spatialAudio, onSpatialAudioChange) = rememberPreference(SpatialAudioKey, false)
     val (bitPerfect) = rememberPreference(BitPerfectKey, false)
+    val (panSpaceMode, onPanSpaceModeChange) = rememberEnumPreference(PanSpaceModeKey, PanSpaceMode.OFF)
+    val (panSpaceAmount, onPanSpaceAmountChange) = rememberPreference(PanSpaceAmountKey, 0.5f)
+    val (panSpaceRate, onPanSpaceRateChange) = rememberPreference(PanSpaceRateKey, PanSpaceEngine.DEFAULT_RATE_HZ)
+    val (panSpaceReverb, onPanSpaceReverbChange) = rememberPreference(PanSpaceReverbKey, false)
     val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
     val importSucceeded by viewModel.importSucceeded.collectAsStateWithLifecycle()
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -126,6 +138,22 @@ fun AxionEqScreen(
                         onClick = { if (!bitPerfect) onSpatialAudioChange(!spatialAudio) },
                     )
                 )
+            )
+
+            PanSpaceReverbToggle(
+                checked = panSpaceReverb,
+                onCheckedChange = onPanSpaceReverbChange,
+                enabled = !bitPerfect,
+            )
+
+            PanSpaceControls(
+                mode = panSpaceMode,
+                onModeChange = onPanSpaceModeChange,
+                amount = panSpaceAmount,
+                onAmountChange = onPanSpaceAmountChange,
+                rate = panSpaceRate,
+                onRateChange = onPanSpaceRateChange,
+                bitPerfect = bitPerfect,
             )
 
             SingleChoiceSegmentedButtonRow(
@@ -203,6 +231,151 @@ fun AxionEqScreen(
             }
 
             Spacer(modifier = Modifier.height(60.dp))
+    }
+}
+
+/**
+ * Surround placement. Centre keeps the vocal in front, 8D turns the whole mix as one ball,
+ * and 16D turns a voice ball and a bass ball in opposite directions.
+ */
+@Composable
+private fun PanSpaceReverbToggle(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(
+                text = stringResource(R.string.pan_space_reverb),
+                style = AppTheme.typography.titleSmall,
+            )
+            Text(
+                text = stringResource(R.string.pan_space_reverb_description),
+                style = AppTheme.typography.bodyMedium,
+                color = AppTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        androidx.compose.material3.Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled,
+        )
+    }
+}
+
+@Composable
+private fun PanSpaceControls(
+    mode: PanSpaceMode,
+    onModeChange: (PanSpaceMode) -> Unit,
+    amount: Float,
+    onAmountChange: (Float) -> Unit,
+    rate: Float,
+    onRateChange: (Float) -> Unit,
+    bitPerfect: Boolean,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = stringResource(R.string.pan_space_title),
+            style = AppTheme.typography.titleSmall,
+            color = AppTheme.colorScheme.primary,
+            modifier = Modifier.padding(start = 8.dp),
+        )
+        SingleChoiceSegmentedButtonRow(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+        ) {
+            PanSpaceMode.entries.forEach { value ->
+                SegmentedButton(
+                    selected = mode == value,
+                    onClick = {
+                        // A moving mode at zero amount would be silent; give it a usable start.
+                        if (value != PanSpaceMode.OFF && amount <= 0f) onAmountChange(0.5f)
+                        onModeChange(value)
+                    },
+                    enabled = !bitPerfect,
+                    label = { Text(stringResource(value.labelRes())) },
+                )
+            }
+        }
+        Text(
+            text = stringResource(
+                if (bitPerfect) {
+                    R.string.spatial_audio_disabled_by_bit_perfect
+                } else {
+                    mode.descriptionRes()
+                },
+            ),
+            style = AppTheme.typography.bodyMedium,
+            color = AppTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 8.dp),
+        )
+        if (mode != PanSpaceMode.OFF && !bitPerfect) {
+            PanSpaceSlider(
+                label = stringResource(R.string.pan_space_amount),
+                valueLabel = "${(amount * 100).roundToInt()}%",
+                value = amount,
+                valueRange = 0f..1f,
+                onValueChange = onAmountChange,
+            )
+            PanSpaceSlider(
+                label = stringResource(R.string.pan_space_speed),
+                valueLabel = stringResource(
+                    R.string.pan_space_seconds_per_turn,
+                    "${((10f / rate.coerceAtLeast(PanSpaceEngine.MIN_RATE_HZ)).roundToInt() / 10f)}",
+                ),
+                value = rate,
+                valueRange = PanSpaceEngine.MIN_RATE_HZ..PanSpaceEngine.MAX_RATE_HZ,
+                onValueChange = onRateChange,
+            )
+        }
+    }
+}
+
+private fun PanSpaceMode.labelRes(): Int = when (this) {
+    PanSpaceMode.OFF -> R.string.pan_space_off
+    PanSpaceMode.CENTRE -> R.string.pan_space_centre
+    PanSpaceMode.EIGHT_D -> R.string.pan_space_eight_d
+    PanSpaceMode.SIXTEEN_D -> R.string.pan_space_sixteen_d
+}
+
+private fun PanSpaceMode.descriptionRes(): Int = when (this) {
+    PanSpaceMode.OFF -> R.string.pan_space_description
+    PanSpaceMode.CENTRE -> R.string.pan_space_centre_description
+    PanSpaceMode.EIGHT_D -> R.string.pan_space_eight_d_description
+    PanSpaceMode.SIXTEEN_D -> R.string.pan_space_sixteen_d_description
+}
+
+@Composable
+private fun PanSpaceSlider(
+    label: String,
+    valueLabel: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(text = label, style = AppTheme.typography.bodyMedium)
+            Text(
+                text = valueLabel,
+                style = AppTheme.typography.bodyMedium,
+                color = AppTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 

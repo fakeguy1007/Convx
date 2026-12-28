@@ -769,7 +769,9 @@
     <string name="song_transitions_desc">Beginnings and endings of songs blend together. Albums and some genres still play without transitions.</string>
     <string name="transition_style">Transition style</string>
     <string name="transition_automix">AutoMix</string>
-    <string name="transition_automix_desc">Songs transition at the perfect moment, based on analysis of the tempo and beats of the music.</string>
+    <string name="transition_automix_desc">Transitions made at the best moment, using an analysis of the tempo and beat of the songs. Creative transitions adds effects.</string>
+    <string name="transition_apple">Apple crossfade</string>
+    <string name="transition_apple_desc">Smooth equal-power crossfade of a set length. Consecutive tracks from the same album play without fading, like Apple Music on iOS.</string>
     <string name="transition_crossfade_desc">Simple song transitions from one to the next for a set duration.</string>
     <string name="transition_off">Off</string>
     <string name="no_playlists">No Playlists</string>

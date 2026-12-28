@@ -27,9 +27,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.roundToLong
+import kotlin.math.sin
 
 @UnstableApi
 class CrossfadeController(
@@ -73,6 +76,8 @@ class CrossfadeController(
     private var fadeEndMs = 0L
 
     private var smartFadeActive = false
+
+    private var appleFadeActive = false
 
     private var incomingCueTimeMs: Long = 0L
 
@@ -252,6 +257,12 @@ class CrossfadeController(
             warmUpcoming()
         }
 
+        // Apple crossfade is its own style: a fixed fade on every song, no analysis.
+        if (AppSettings.appleCrossfade.value) {
+            considerAppleCrossfade(duration)
+            return
+        }
+
         if (AppSettings.smartFadeEnabled.value) {
             considerSmartTransition(duration)
             return
@@ -265,6 +276,63 @@ class CrossfadeController(
         if (remaining > fade + ARM_LEAD_MS) return
 
         begin(fade, endMs = duration, smart = false)
+    }
+
+    /**
+     * A crossfade like Apple Music on iOS: one fixed length on every track, both tracks at
+     * normal speed, no filters, no cue jump, and the fade ends at the track end. Tracks from
+     * the same album that follow one another stay gapless.
+     */
+    private fun considerAppleCrossfade(duration: Long) {
+        val player = active()
+        val currentItem = player.currentMediaItem ?: return
+        val nextIndex = player.nextMediaItemIndex
+        if (nextIndex == C.INDEX_UNSET) return
+
+        // No beat analysis is needed, so no smart marker is shown.
+        AppSettings.smartTransitionWindow.value = null
+
+        val fade = fadeFor(duration)
+        if (fade <= 0L) return
+
+        // Like iOS Apple Music, consecutive tracks from the same album stay gapless.
+        if (isConsecutiveSameAlbum(player, currentItem, nextIndex)) return
+
+        val remaining = duration - player.currentPosition
+        if (remaining > fade + ARM_LEAD_MS) return
+
+        // Not marked smart: this fade does not depend on the Automix setting being on.
+        begin(
+            fade = fade,
+            endMs = duration,
+            smart = false,
+            apple = true,
+            renderStyle = Render(style = TransitionStyle.GAPLESS),
+        )
+    }
+
+    private fun isConsecutiveSameAlbum(
+        player: ExoPlayer,
+        currentItem: MediaItem,
+        nextIndex: Int,
+    ): Boolean {
+        if (player.shuffleModeEnabled) return false
+        if (nextIndex != player.currentMediaItemIndex + 1) return false
+
+        val currentAlbum = currentItem.mediaMetadata.albumTitle?.toString()?.trim().orEmpty()
+        if (currentAlbum.isEmpty()) return false
+
+        val nextItem = player.getMediaItemAt(nextIndex)
+        val nextAlbum = nextItem.mediaMetadata.albumTitle?.toString()?.trim().orEmpty()
+        if (!currentAlbum.equals(nextAlbum, ignoreCase = true)) return false
+
+        // Avoid treating two different artists' "Greatest Hits" albums as the same album.
+        val currentArtist = (currentItem.mediaMetadata.albumArtist ?: currentItem.mediaMetadata.artist)
+            ?.toString()?.trim().orEmpty()
+        val nextArtist = (nextItem.mediaMetadata.albumArtist ?: nextItem.mediaMetadata.artist)
+            ?.toString()?.trim().orEmpty()
+        return currentArtist.isEmpty() || nextArtist.isEmpty() ||
+            currentArtist.equals(nextArtist, ignoreCase = true)
     }
 
     private fun considerSmartTransition(duration: Long) {
@@ -416,6 +484,7 @@ class CrossfadeController(
         fade: Long,
         endMs: Long,
         smart: Boolean,
+        apple: Boolean = false,
         cueTimeMs: Long = 0L,
         playbackRate: Double = 1.0,
         renderStyle: Render = Render(),
@@ -427,22 +496,29 @@ class CrossfadeController(
         val nextIndex = out.nextMediaItemIndex
         if (nextIndex == C.INDEX_UNSET) return false
 
-        val outgoingMediaId = out.currentMediaItem?.mediaId
-        val incomingMediaId = out.getMediaItemAt(nextIndex).mediaId
-        val djPlan = djEngine?.planTransition(
-            outgoingMediaId,
-            incomingMediaId,
-            out.duration.takeIf { it != C.TIME_UNSET } ?: 0L,
-        )
+        val djPlan = if (apple) {
+            null
+        } else {
+            djEngine?.planTransition(
+                out.currentMediaItem?.mediaId,
+                out.getMediaItemAt(nextIndex).mediaId,
+                out.duration.takeIf { it != C.TIME_UNSET } ?: 0L,
+            )
+        }
         fadeMs = fade
         fadeEndMs = endMs
         smartFadeActive = smart
-        incomingCueTimeMs = cueTimeMs.coerceAtLeast(0L)
-        val requestedRate = djPlan?.takeIf { it.tier != DjMixTier.PLAIN_CROSSFADE }
-            ?.incomingSpeedAdjustment?.toDouble() ?: playbackRate
+        appleFadeActive = apple
+        incomingCueTimeMs = if (apple) 0L else cueTimeMs.coerceAtLeast(0L)
+        val requestedRate = if (apple) {
+            1.0
+        } else {
+            djPlan?.takeIf { it.tier != DjMixTier.PLAIN_CROSSFADE }
+                ?.incomingSpeedAdjustment?.toDouble() ?: playbackRate
+        }
         incomingPlaybackRate = requestedRate.takeIf { it.isFinite() && it in 0.94..1.06 } ?: 1.0
         lastTempoUpdateAt = 0L
-        render = renderStyle
+        render = if (apple) Render(style = TransitionStyle.GAPLESS) else renderStyle
         armDeadline = SystemClock.elapsedRealtime() + ARM_TIMEOUT_MS
         handedOff = false
         outgoing = out
@@ -453,10 +529,10 @@ class CrossfadeController(
 
         Log.d(
             TAG,
-            "arm ${if (smart) "smart" else "standard"} fade=${fade}ms end=${endMs}ms " +
-                "cue=${incomingCueTimeMs}ms rate=$incomingPlaybackRate at=${out.currentPosition}ms " +
-                "style=${render.style} bassSwap=${render.bassSwap}@${render.bassSwapFraction} " +
-                "sweep=${render.filterSweep}",
+            "arm ${when { apple -> "apple"; smart -> "smart"; else -> "standard" }} " +
+                "fade=${fade}ms end=${endMs}ms cue=${incomingCueTimeMs}ms rate=$incomingPlaybackRate " +
+                "at=${out.currentPosition}ms style=${render.style} " +
+                "bassSwap=${render.bassSwap}@${render.bassSwapFraction} sweep=${render.filterSweep}",
         )
 
         into.skipSilenceEnabled = out.skipSilenceEnabled
@@ -492,7 +568,9 @@ class CrossfadeController(
         val outgoingPlayer = outgoing ?: return bail()
         val incomingPlayer = incoming ?: return bail()
 
-        djEngine?.startTransitionEffects(outgoingPlayer, incomingPlayer, fadeMs)
+        if (!appleFadeActive) {
+            djEngine?.startTransitionEffects(outgoingPlayer, incomingPlayer, fadeMs)
+        }
         rideFilters(0f)
         djEngine?.filterFor(incomingPlayer)?.snapToTargets()
 
@@ -542,13 +620,15 @@ class CrossfadeController(
         incomingPlayer.volume = riseGain(fadeProgress)
         outgoingPlayer.volume = if (djEngine?.holdsTail == true) 1f else fallGain(fadeProgress)
         rideFilters(fadeProgress)
-        djEngine?.driveTransitionEffects(outgoingPlayer, incomingPlayer, fadeProgress)
-        recoverTempo(incomingPlayer, fadeProgress)
+        if (!appleFadeActive) {
+            djEngine?.driveTransitionEffects(outgoingPlayer, incomingPlayer, fadeProgress)
+            recoverTempo(incomingPlayer, fadeProgress)
+        }
 
-        val settingSwitchedOff = if (smartFadeActive) {
-            !AppSettings.smartFadeEnabled.value
-        } else {
-            configuredFadeMs() <= 0L
+        val settingSwitchedOff = when {
+            smartFadeActive -> !AppSettings.smartFadeEnabled.value
+            appleFadeActive -> !AppSettings.appleCrossfade.value || configuredFadeMs() <= 0L
+            else -> configuredFadeMs() <= 0L
         }
         val done = fadeProgress >= 1f ||
             outgoingPlayer.playbackState == Player.STATE_ENDED ||
@@ -629,12 +709,18 @@ class CrossfadeController(
         queuedItemCount = 0
         incomingCueTimeMs = 0L
         incomingPlaybackRate = 1.0
+        smartFadeActive = false
+        appleFadeActive = false
         djEngine?.clearActivePlan()
         phase = Phase.IDLE
     }
 
     private fun stillWorthFading(): Boolean {
-        val stillOn = if (smartFadeActive) AppSettings.smartFadeEnabled.value else configuredFadeMs() > 0L
+        val stillOn = when {
+            smartFadeActive -> AppSettings.smartFadeEnabled.value
+            appleFadeActive -> AppSettings.appleCrossfade.value && configuredFadeMs() > 0L
+            else -> configuredFadeMs() > 0L
+        }
         return stillOn && (outgoing ?: active()).hasNextMediaItem()
     }
 
@@ -744,9 +830,14 @@ class CrossfadeController(
             incomingPlaybackRate != 1.0
         )
 
-    private fun riseGain(progress: Float): Float = CrossfadeEnvelope.incomingGain(progress)
+    // Equal power keeps the loudness steady in the middle of the fade.
+    private fun riseGain(progress: Float): Float =
+        if (appleFadeActive) sin(progress.coerceIn(0f, 1f) * (PI / 2.0)).toFloat()
+        else CrossfadeEnvelope.incomingGain(progress)
 
-    private fun fallGain(progress: Float): Float = CrossfadeEnvelope.outgoingGain(progress)
+    private fun fallGain(progress: Float): Float =
+        if (appleFadeActive) cos(progress.coerceIn(0f, 1f) * (PI / 2.0)).toFloat()
+        else CrossfadeEnvelope.outgoingGain(progress)
 
     private companion object {
         const val TAG = "ConvxCrossfade"

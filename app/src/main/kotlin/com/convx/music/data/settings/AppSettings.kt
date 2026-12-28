@@ -9,6 +9,8 @@ object AppSettings {
     val crossfadeSeconds get() = PlaybackSettings.crossfadeSeconds
     val playbackSpeed get() = PlaybackSettings.playbackSpeed
     val smartFadeEnabled get() = PlaybackSettings.smartFadeEnabled
+    val creativeTransitions get() = PlaybackSettings.creativeTransitions
+    val appleCrossfade get() = PlaybackSettings.appleCrossfade
     val smartMixInProgress get() = PlaybackSettings.smartMixInProgress
     val smartTransitionWindow get() = PlaybackSettings.smartTransitionWindow
     val smartAnalysis get() = PlaybackSettings.smartAnalysis
