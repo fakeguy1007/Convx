@@ -113,6 +113,7 @@ import com.convx.music.constants.TidalQualityKey
 import com.convx.music.constants.TidalInstanceUrlKey
 import com.convx.music.constants.AutoLoadMoreKey
 import com.convx.music.constants.AutoSkipNextOnErrorKey
+import com.convx.music.constants.AppleCrossfadeKey
 import com.convx.music.constants.AutoDjMixingEnabledKey
 import com.convx.music.constants.CreativeTransitionsEnabledKey
 import com.convx.music.constants.DjReverbTypeKey
@@ -1142,6 +1143,7 @@ class MusicService :
         val enabled: Boolean,
         val durationSeconds: Float,
         val autoMix: Boolean,
+        val apple: Boolean,
         val creative: Boolean,
         val reverb: ReverbType,
         val delay: DelayType,
@@ -1150,13 +1152,16 @@ class MusicService :
     private fun observeTransitionPreferences() {
         dataStore.data.map { prefs ->
             val enabled = (prefs[CrossfadeEnabledKey] ?: false) && !(prefs[BitPerfectKey] ?: false)
-            val autoMix = enabled && (prefs[AutoDjMixingEnabledKey] ?: false)
+            // Apple crossfade and Automix are separate styles; Apple wins if both are on.
+            val apple = enabled && (prefs[AppleCrossfadeKey] ?: false)
+            val autoMix = enabled && !apple && (prefs[AutoDjMixingEnabledKey] ?: false)
             val seconds = (prefs[CrossfadeDurationKey] ?: DEFAULT_CROSSFADE_SECONDS)
                 .takeIf { it.isFinite() } ?: DEFAULT_CROSSFADE_SECONDS
             TransitionPreferences(
                 enabled = enabled,
                 durationSeconds = seconds.coerceIn(1f, 12f),
                 autoMix = autoMix,
+                apple = apple,
                 creative = autoMix && (prefs[CreativeTransitionsEnabledKey] ?: false),
                 reverb = prefs[DjReverbTypeKey].toEnum(ReverbType.AUTO),
                 delay = prefs[DjDelayTypeKey].toEnum(DelayType.AUTO),
@@ -1164,6 +1169,8 @@ class MusicService :
         }.distinctUntilChanged().collect(scope) { preferences ->
             AppSettings.crossfadeSeconds.floatValue = if (preferences.enabled) preferences.durationSeconds else 0f
             AppSettings.smartFadeEnabled.value = preferences.autoMix
+            AppSettings.appleCrossfade.value = preferences.apple
+            AppSettings.creativeTransitions.value = preferences.creative
             if (!preferences.autoMix) trackAnalyzer?.cancelPending()
             djEngine.enabled = preferences.autoMix
             djEngine.creativeEnabled = preferences.creative

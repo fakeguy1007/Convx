@@ -694,6 +694,9 @@ val SheetCornerRadiusKey = floatPreferencesKey("sheetCornerRadius")
 
 /** Off by default. Adds loop rolls, echo tails, and turntable brakes to transitions that may expose a seam. */
 val CreativeTransitionsEnabledKey = booleanPreferencesKey("creativeTransitionsEnabled")
+
+/** Fixed-length crossfade with no beat matching, the same fade on every song. */
+val AppleCrossfadeKey = booleanPreferencesKey("appleCrossfadeEnabled")
 val DjReverbTypeKey = stringPreferencesKey("djReverbType")
 val DjDelayTypeKey = stringPreferencesKey("djDelayType")
 val StemQualityKey = stringPreferencesKey("stemQuality")

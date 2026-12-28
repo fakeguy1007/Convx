@@ -252,6 +252,12 @@ class CrossfadeController(
             warmUpcoming()
         }
 
+        // Apple crossfade is its own style: a fixed fade on every song, no analysis.
+        if (AppSettings.appleCrossfade.value) {
+            considerPlainFade(duration)
+            return
+        }
+
         if (AppSettings.smartFadeEnabled.value) {
             considerSmartTransition(duration)
             return
@@ -264,6 +270,25 @@ class CrossfadeController(
         val remaining = duration - player.currentPosition
         if (remaining > fade + ARM_LEAD_MS) return
 
+        begin(fade, endMs = duration, smart = false)
+    }
+
+    /**
+     * A plain crossfade, like Apple Music's: one fixed length on every track, both tracks
+     * at normal speed, no filters, no cue jump, and the fade ends at the track end.
+     */
+    private fun considerPlainFade(duration: Long) {
+        val player = active()
+        val fade = fadeFor(duration)
+        if (fade <= 0L) return
+
+        // No beat analysis is needed, so no smart marker is shown.
+        AppSettings.smartTransitionWindow.value = null
+
+        val startAtMs = (duration - fade).coerceAtLeast(0L)
+        if (startAtMs - player.currentPosition > ARM_LEAD_MS) return
+
+        // Not marked smart: this fade does not depend on the Automix setting being on.
         begin(fade, endMs = duration, smart = false)
     }
 
