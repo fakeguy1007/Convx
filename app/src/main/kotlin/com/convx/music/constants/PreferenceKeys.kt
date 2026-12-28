@@ -202,6 +202,15 @@ val SpatialAudioKey = booleanPreferencesKey("spatialAudio")
 /** Center-channel reduction for a stereo karaoke mix. */
 val VocalSuppressionKey = floatPreferencesKey("vocalSuppression")
 
+/** Surround placement ([com.convx.music.playback.audio.PanSpaceAudioProcessor]): OFF, CENTRE, EIGHT_D or SIXTEEN_D. */
+val PanSpaceModeKey = stringPreferencesKey("panSpaceMode")
+/** How strong the effect is, 0..1. */
+val PanSpaceAmountKey = floatPreferencesKey("panSpaceAmount")
+/** Turn speed of the balls, in turns per second. */
+val PanSpaceRateKey = floatPreferencesKey("panSpaceRate")
+/** Optional stereo room reverb around the orbiting sound (off by default). */
+val PanSpaceReverbKey = booleanPreferencesKey("panSpaceReverb")
+
 // JioSaavn streaming
 val EnableSaavnStreamingKey = booleanPreferencesKey("enableSaavnStreaming")
 val SaavnAudioQualityKey    = stringPreferencesKey("saavnAudioQuality")

@@ -166,6 +166,10 @@ import com.convx.music.constants.PreventDuplicateTracksInQueueKey
 import com.convx.music.constants.SimilarContent
 import com.convx.music.constants.SkipSilenceInstantKey
 import com.convx.music.constants.BitPerfectKey
+import com.convx.music.constants.PanSpaceAmountKey
+import com.convx.music.constants.PanSpaceModeKey
+import com.convx.music.constants.PanSpaceRateKey
+import com.convx.music.constants.PanSpaceReverbKey
 import com.convx.music.constants.SpatialAudioKey
 import com.convx.music.constants.VocalSuppressionKey
 import com.convx.music.constants.SkipSilenceKey
@@ -217,6 +221,9 @@ import com.convx.music.playback.audio.DjMixPlan
 import com.convx.music.playback.audio.DjMixTier
 import com.convx.music.playback.audio.LosslessStallWatchdogAudioProcessor
 import com.convx.music.playback.audio.SilenceDetectorAudioProcessor
+import com.convx.music.playback.audio.PanSpaceAudioProcessor
+import com.convx.music.playback.audio.PanSpaceEngine
+import com.convx.music.playback.audio.PanSpaceMode
 import com.convx.music.playback.audio.SpatialAudioProcessor
 import com.convx.music.playback.audio.VocalSuppressionAudioProcessor
 import com.convx.music.playback.queues.EmptyQueue
@@ -413,6 +420,10 @@ class MusicService :
     private var cachedBitPerfect = false
     private var cachedOffloadEnabled = false
     private var cachedSpatialAudio = false
+    private var cachedPanSpaceMode = PanSpaceMode.OFF
+    private var cachedPanSpaceAmount = 0f
+    private var cachedPanSpaceRate = PanSpaceEngine.DEFAULT_RATE_HZ
+    private var cachedPanSpaceReverb = false
     private var cachedVocalSuppression = 0f
 
     private var crossfade: CrossfadeController? = null
@@ -527,6 +538,7 @@ class MusicService :
     private val playerEqualizers = HashMap<Player, CustomEqualizerAudioProcessor>()
     private val playerStallWatchdogs = HashMap<Player, LosslessStallWatchdogAudioProcessor>()
     private val playerSpatialProcessors = HashMap<Player, SpatialAudioProcessor>()
+    private val playerPanSpaceProcessors = HashMap<Player, PanSpaceAudioProcessor>()
     private val playerVocalSuppressionProcessors = HashMap<Player, VocalSuppressionAudioProcessor>()
 
     private val instantSilenceSkipEnabled = MutableStateFlow(false)
@@ -934,6 +946,7 @@ class MusicService :
                 // Perfect for the same reason the EQ does — the toggle's own value is
                 // left alone and restores when Bit Perfect goes back off.
                 audioEffects.applySpatialAudio()
+                audioEffects.applyPanSpace()
                 audioEffects.applyVocalSuppression()
 
                 if (bitPerfect) {
@@ -952,6 +965,38 @@ class MusicService :
             .collectLatest(scope) { spatial ->
                 cachedSpatialAudio = spatial
                 audioEffects.applySpatialAudio()
+            }
+
+        dataStore.data
+            .map { it[PanSpaceModeKey].toEnum(PanSpaceMode.OFF) }
+            .distinctUntilChanged()
+            .collectLatest(scope) { mode ->
+                cachedPanSpaceMode = mode
+                audioEffects.applyPanSpace()
+            }
+
+        dataStore.data
+            .map { it[PanSpaceAmountKey] ?: 0.5f }
+            .distinctUntilChanged()
+            .collectLatest(scope) { amount ->
+                cachedPanSpaceAmount = amount.coerceIn(0f, 1f)
+                audioEffects.applyPanSpace()
+            }
+
+        dataStore.data
+            .map { it[PanSpaceRateKey] ?: PanSpaceEngine.DEFAULT_RATE_HZ }
+            .distinctUntilChanged()
+            .collectLatest(scope) { rate ->
+                cachedPanSpaceRate = rate.coerceIn(PanSpaceEngine.MIN_RATE_HZ, PanSpaceEngine.MAX_RATE_HZ)
+                audioEffects.applyPanSpace()
+            }
+
+        dataStore.data
+            .map { it[PanSpaceReverbKey] ?: false }
+            .distinctUntilChanged()
+            .collectLatest(scope) { enabled ->
+                cachedPanSpaceReverb = enabled
+                audioEffects.applyPanSpace()
             }
 
         dataStore.data
@@ -1426,17 +1471,22 @@ class MusicService :
         val djDelay = DelayAudioProcessor()
         val djAmbience = DjAmbienceAudioProcessor()
         val spatialProcessor = SpatialAudioProcessor()
+        val panSpaceProcessor = PanSpaceAudioProcessor()
         val vocalSuppressionProcessor = VocalSuppressionAudioProcessor()
         // Use cached preferences; reading DataStore here could stall player creation during crossfade.
         silenceProcessor.instantModeEnabled = cachedSkipSilence && cachedSkipSilenceInstant && !roomPlaybackBridge.jamActive.value
         spatialProcessor.enabled = cachedSpatialAudio && !cachedBitPerfect
+        panSpaceProcessor.mode = if (cachedBitPerfect) PanSpaceMode.OFF else cachedPanSpaceMode
+        panSpaceProcessor.amount = cachedPanSpaceAmount
+        panSpaceProcessor.rateHz = cachedPanSpaceRate
+        panSpaceProcessor.reverbEnabled = cachedPanSpaceReverb && !cachedBitPerfect
         vocalSuppressionProcessor.amount = if (cachedBitPerfect) 0f else cachedVocalSuppression
 
         val player = ExoPlayer.Builder(this)
             .setMediaSourceFactory(streamResolver.createMediaSourceFactory())
             .setRenderersFactory(
                 streamResolver.createRenderersFactory(
-                    eqProcessor, silenceProcessor, stallWatchdog, bpmAnalyzer, spatialProcessor, vocalSuppressionProcessor,
+                    eqProcessor, silenceProcessor, stallWatchdog, bpmAnalyzer, spatialProcessor, panSpaceProcessor, vocalSuppressionProcessor,
                     djFilter, djTail, djDelay, djAmbience, analysisOnly,
                 )
             )
@@ -1470,6 +1520,7 @@ class MusicService :
             playerEqualizers[player] = eqProcessor
             playerStallWatchdogs[player] = stallWatchdog
             playerSpatialProcessors[player] = spatialProcessor
+            playerPanSpaceProcessors[player] = panSpaceProcessor
             playerVocalSuppressionProcessors[player] = vocalSuppressionProcessor
         }
         djEngine.registerPlayer(player, bpmAnalyzer, djFilter, djTail, djDelay, djAmbience)
@@ -1488,6 +1539,7 @@ class MusicService :
         playerSilenceProcessors.remove(target)
         playerStallWatchdogs.remove(target)
         playerSpatialProcessors.remove(target)
+        playerPanSpaceProcessors.remove(target)
         playerVocalSuppressionProcessors.remove(target)
         target.release()
     }
@@ -2497,6 +2549,17 @@ class MusicService :
         fun applySpatialAudio() {
             val on = cachedSpatialAudio && !cachedBitPerfect
             playerSpatialProcessors.values.forEach { it.enabled = on }
+        }
+
+        /** Surround placement rewrites samples too, so it is held off while Bit Perfect is on. */
+        fun applyPanSpace() {
+            val mode = if (cachedBitPerfect) PanSpaceMode.OFF else cachedPanSpaceMode
+            playerPanSpaceProcessors.values.forEach { processor ->
+                processor.mode = mode
+                processor.amount = cachedPanSpaceAmount
+                processor.rateHz = cachedPanSpaceRate
+                processor.reverbEnabled = cachedPanSpaceReverb && !cachedBitPerfect
+            }
         }
 
         fun applyVocalSuppression() {
@@ -3812,6 +3875,7 @@ class MusicService :
             stallWatchdog: LosslessStallWatchdogAudioProcessor,
             bpmAnalyzer: TrackAnalyzerAudioProcessor,
             spatialProcessor: SpatialAudioProcessor,
+            panSpaceProcessor: PanSpaceAudioProcessor,
             vocalSuppressionProcessor: VocalSuppressionAudioProcessor,
             djFilter: DjFilterAudioProcessor,
             djTail: DjTailAudioProcessor,
@@ -3840,6 +3904,7 @@ class MusicService :
                                 // untouched mix, before the DJ chain so a transition's own
                                 // low end isn't fed back in by the widener's crossfeed.
                                 spatialProcessor,
+                                panSpaceProcessor,
                                 vocalSuppressionProcessor,
                                 djFilter,
                                 djTail,
