@@ -300,7 +300,7 @@ new file mode 100644
 index 0000000..1334cc4
 --- /dev/null
 +++ b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceEngine.kt
-@@ -0,0 +1,1116 @@
+@@ -0,0 +1,1170 @@
 +/**
 + * Convx Project (C) 2026
 + * Licensed under GPL-3.0 | See git history for contributors
@@ -347,12 +347,12 @@ index 0000000..1334cc4
 + * - [PanSpaceMode.EIGHT_D] keeps bass (<150 Hz) at the centre and orbits the mix
 + *   counter-clockwise with an extra pre-delay gap, open front pass, and back tailing halo.
 + * - [PanSpaceMode.SIXTEEN_D] keeps bass (<150 Hz) at the centre, orbits the vocal band
-+ *   clockwise on the outer ring, orbits low-mid counter-clockwise on the inner ring,
-+ *   and sweeps the highs (>4.2 kHz) along an overhead arc above the head with elevation EQ,
-+ *   a wider pre-delay gap, and extra spacious stereo room halo.
-+ * - [PanSpaceMode.DOME] keeps only bass (<150 Hz) anchored at the centre and spreads
-+ *   everything else simultaneously around you (widened sides + short Haas surround ring)
-+ *   and overhead (8 kHz elevation lift).
++ *   clockwise on the outer ring while arcing it overhead above the head with elevation EQ,
++ *   and orbits low-mid (inner) + highs (middle) anti-clockwise together with a wider
++ *   pre-delay gap and extra spacious stereo room halo.
++ * - [PanSpaceMode.DOME] keeps only bass (<150 Hz) anchored at the centre and feeds the
++ *   entire >150 Hz mix into a 16-speaker Fibonacci sphere with prime-spaced delays and
++ *   all-pass diffusion, creating an enveloping "inside the music" shell with no ringing.
 + *
 + * The left and right channels stay apart. Only the bass below [BASS_LOCK_HZ] is summed to
 + * mono and kept in the centre, so the kick and the sub do not fly around. A phase-matched
@@ -435,12 +435,22 @@ index 0000000..1334cc4
 +    private val overheadDipRight = Biquad()
 +    private var overheadCounter = 0
 +
-+    /** Short decorrelated Haas delay lines for the static 360° dome ring. */
++    /** 16-speaker Fibonacci sphere delay line and all-pass diffusers for [PanSpaceMode.DOME]. */
 +    private var domeBufLeft = FloatArray(0)
 +    private var domeBufRight = FloatArray(0)
 +    private var domeIndex = 0
-+    private var domeTapLeft = 0
-+    private var domeTapRight = 0
++    private var sphereTapsL = IntArray(SPHERE_SPEAKERS)
++    private var sphereTapsR = IntArray(SPHERE_SPEAKERS)
++    private var sphereGainL = FloatArray(SPHERE_SPEAKERS)
++    private var sphereGainR = FloatArray(SPHERE_SPEAKERS)
++    private var domeApLeftA = FloatArray(0)
++    private var domeApRightA = FloatArray(0)
++    private var domeApLeftB = FloatArray(0)
++    private var domeApRightB = FloatArray(0)
++    private var domeApIdxLA = 0
++    private var domeApIdxRA = 0
++    private var domeApIdxLB = 0
++    private var domeApIdxRB = 0
 +
 +    /** Slow random speed drift of the orbit, kept between blocks. */
 +    private var spin = 1f
@@ -493,7 +503,15 @@ index 0000000..1334cc4
 +            domeBufLeft.fill(0f)
 +            domeBufRight.fill(0f)
 +        }
++        if (domeApLeftA.isNotEmpty()) domeApLeftA.fill(0f)
++        if (domeApRightA.isNotEmpty()) domeApRightA.fill(0f)
++        if (domeApLeftB.isNotEmpty()) domeApLeftB.fill(0f)
++        if (domeApRightB.isNotEmpty()) domeApRightB.fill(0f)
 +        domeIndex = 0
++        domeApIdxLA = 0
++        domeApIdxRA = 0
++        domeApIdxLB = 0
++        domeApIdxRB = 0
 +        smoothedLeft = 1f
 +        smoothedRight = 1f
 +        smoothingStarted = false
@@ -548,13 +566,36 @@ index 0000000..1334cc4
 +        restSpatializer.prepare(sampleRate)
 +        airSpatializer.prepare(sampleRate)
 +        reverb.prepare(sampleRate)
-+        domeTapLeft = ((DOME_TAP_L_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1)
-+        domeTapRight = ((DOME_TAP_R_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1)
-+        val domeSize = maxOf(domeTapLeft, domeTapRight) + 2
++        val goldenAngle = PI * (3.0 - sqrt(5.0))
++        var maxTap = 1
++        for (i in 0 until SPHERE_SPEAKERS) {
++            // Evenly spaced Fibonacci sphere direction (x = L/R, y = front/back, z = up/down).
++            val z = 1.0 - (2.0 * i + 1.0) / SPHERE_SPEAKERS
++            val radius = sqrt((1.0 - z * z).coerceAtLeast(0.0))
++            val theta = goldenAngle * i
++            val x = radius * cos(theta)
++            val angle = (x + 1.0) * (PI / 4.0)
++            val sign = if (i % 2 == 0) 1f else -1f
++            sphereGainL[i] = (cos(angle) * sign).toFloat()
++            sphereGainR[i] = (sin(angle) * sign).toFloat()
++            val baseMs = SPHERE_DELAY_MS[i]
++            val itdMs = (x * SPHERE_ITD_MS).coerceIn(-0.4, 0.4)
++            val tapL = (((baseMs + maxOf(0.0, itdMs)) * 0.001) * sampleRate).toInt().coerceAtLeast(1)
++            val tapR = (((baseMs + maxOf(0.0, -itdMs)) * 0.001) * sampleRate).toInt().coerceAtLeast(1)
++            sphereTapsL[i] = tapL
++            sphereTapsR[i] = tapR
++            if (tapL > maxTap) maxTap = tapL
++            if (tapR > maxTap) maxTap = tapR
++        }
++        val domeSize = maxTap + 2
 +        if (domeBufLeft.size != domeSize) {
 +            domeBufLeft = FloatArray(domeSize)
 +            domeBufRight = FloatArray(domeSize)
 +        }
++        domeApLeftA = FloatArray(((DOME_AP_A_L_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1))
++        domeApRightA = FloatArray(((DOME_AP_A_R_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1))
++        domeApLeftB = FloatArray(((DOME_AP_B_L_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1))
++        domeApRightB = FloatArray(((DOME_AP_B_R_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1))
 +        reset()
 +    }
 +
@@ -664,9 +705,9 @@ index 0000000..1334cc4
 +    }
 +
 +    /**
-+     * 16D mode (matches hand-drawn layout): bass locked at centre; vocal orbits clockwise
-+     * on the outer ring; low-mid (inner) and highs (middle) orbit anti-clockwise together,
-+     * backed by a wider pre-delay gap and extra spacious stereo room halo.
++     * 16D mode: bass locked at centre; vocal orbits clockwise on the outer ring AND arcs
++     * overhead above the head with elevation EQ; low-mid (inner) and highs (middle) orbit
++     * anti-clockwise together, backed by a wider pre-delay gap and stereo room halo.
 +     */
 +    private fun sixteenD(pcm: ShortArray, frames: Int, sampleRate: Int, depth: Float) {
 +        reverb.setPreDelayMs(sampleRate, GAP_MS_16D)
@@ -715,26 +756,9 @@ index 0000000..1334cc4
 +            val highsLeft = voiceLeft.highPart(upperLeft)
 +            val highsRight = voiceRight.highPart(upperRight)
 +
-+            // Outer ring: Vocal (clockwise, widest swing)
-+            voiceSpatializer.process(
-+                voiceLeftBand,
-+                voiceRightBand,
-+                phaseReal.toFloat(),
-+                phaseImaginary.toFloat(),
-+                depth * VOCAL_DEPTH_SCALE,
-+            )
-+            // Inner ring: Low-mid (anti-clockwise, tightest swing)
-+            restSpatializer.process(
-+                lowMidLeft,
-+                lowMidRight,
-+                secondReal.toFloat(),
-+                secondImaginary.toFloat(),
-+                depth * LOW_DEPTH_SCALE,
-+            )
-+            // Overhead arc: elevation 0 (ear level) to 1 (directly above the crown).
++            // Outer ring + overhead arc: Vocal orbits clockwise AND rises above the head.
 +            val elevation = ((elevImaginary.toFloat() + 1f) * 0.5f).coerceIn(0f, 1f)
-+            val overheadLateral = airReal.toFloat() * (1f - OVERHEAD_ZENITH_NARROW * elevation * depth)
-+            val overheadDepth = depth * HIGH_DEPTH_SCALE
++            val vocalLateral = phaseReal.toFloat() * (1f - OVERHEAD_ZENITH_NARROW * elevation * depth)
 +            if (overheadCounter <= 0) {
 +                val peakDb = OVERHEAD_PEAK_DB * elevation * depth
 +                val dipDb = OVERHEAD_DIP_DB * elevation * depth
@@ -745,23 +769,40 @@ index 0000000..1334cc4
 +                overheadCounter = OVERHEAD_UPDATE_FRAMES
 +            }
 +            overheadCounter--
-+            val liftedHighsLeft = overheadDipLeft.process(overheadPeakLeft.process(highsLeft))
-+            val liftedHighsRight = overheadDipRight.process(overheadPeakRight.process(highsRight))
-+            airSpatializer.process(
-+                liftedHighsLeft,
-+                liftedHighsRight,
-+                overheadLateral,
-+                airImaginary.toFloat(),
-+                overheadDepth,
++            val liftedVoiceLeft = overheadDipLeft.process(overheadPeakLeft.process(voiceLeftBand))
++            val liftedVoiceRight = overheadDipRight.process(overheadPeakRight.process(voiceRightBand))
++            voiceSpatializer.process(
++                liftedVoiceLeft,
++                liftedVoiceRight,
++                vocalLateral,
++                phaseImaginary.toFloat(),
++                depth * VOCAL_DEPTH_SCALE,
 +            )
 +            val overheadGain = 1f + OVERHEAD_LIFT * elevation * depth
 +
-+            val dryLeft = voiceSpatializer.outLeft +
++            // Inner ring: Low-mid (anti-clockwise, tightest swing)
++            restSpatializer.process(
++                lowMidLeft,
++                lowMidRight,
++                secondReal.toFloat(),
++                secondImaginary.toFloat(),
++                depth * LOW_DEPTH_SCALE,
++            )
++            // Middle ring: Highs orbit anti-clockwise together with low-mids
++            airSpatializer.process(
++                highsLeft,
++                highsRight,
++                airReal.toFloat(),
++                airImaginary.toFloat(),
++                depth * HIGH_DEPTH_SCALE,
++            )
++
++            val dryLeft = voiceSpatializer.outLeft * overheadGain +
 +                restSpatializer.outLeft +
-+                airSpatializer.outLeft * overheadGain
-+            val dryRight = voiceSpatializer.outRight +
++                airSpatializer.outLeft
++            val dryRight = voiceSpatializer.outRight * overheadGain +
 +                restSpatializer.outRight +
-+                airSpatializer.outRight * overheadGain
++                airSpatializer.outRight
 +            val wetLeft: Float
 +            val wetRight: Float
 +            if (reverbEnabled) {
@@ -781,20 +822,17 @@ index 0000000..1334cc4
 +    }
 +
 +    /**
-+     * Static Dome mode: only deep bass (<150 Hz) stays anchored at the centre.
-+     * Everything else wraps around you simultaneously via side widening, a short
-+     * decorrelated Haas surround ring, and static overhead elevation EQ on the highs.
++     * All-band diffuse Dome/Sphere mode: only deep bass (<150 Hz) stays anchored at the centre.
++     * Every one of the 16 virtual Fibonacci-sphere speakers plays the entire >150 Hz mix with
++     * staggered prime-spaced delays, subtle ITD, alternating polarity, and all-pass diffusion
++     * so the speakers fuse into one smooth "inside the music" shell with no metallic ringing.
 +     */
 +    private fun dome(pcm: ShortArray, frames: Int, sampleRate: Int, depth: Float) {
 +        reverb.setPreDelayMs(sampleRate, GAP_MS_16D)
-+        overheadPeakLeft.setPeaking(sampleRate, OVERHEAD_PEAK_HZ, OVERHEAD_PEAK_Q, DOME_OVERHEAD_PEAK_DB * depth)
-+        overheadDipLeft.setPeaking(sampleRate, OVERHEAD_DIP_HZ, OVERHEAD_DIP_Q, DOME_OVERHEAD_DIP_DB * depth)
-+        overheadPeakRight.copyCoefficientsFrom(overheadPeakLeft)
-+        overheadDipRight.copyCoefficientsFrom(overheadDipLeft)
 +        val bufSize = domeBufLeft.size
-+        val sideGain = 1f + DOME_SIDE_WIDEN * depth
-+        val ringMix = DOME_RING_MIX * depth
-+        val overheadGain = 1f + DOME_OVERHEAD_LIFT * depth
++        val norm = 1f / sqrt(SPHERE_SPEAKERS.toFloat())
++        val dryKeep = 1f - DOME_SPHERE_BLEND * depth
++        val wetSphere = DOME_SPHERE_MIX * depth
 +
 +        var index = 0
 +        repeat(frames) {
@@ -804,34 +842,44 @@ index 0000000..1334cc4
 +            val bodyLeft = bassLeft.highPart(left)
 +            val bodyRight = bassRight.highPart(right)
 +
-+            // Split body into ear-level (<4.2 kHz) and overhead canopy (>4.2 kHz).
-+            val earLeft = voiceLeft.lowPart(bodyLeft)
-+            val earRight = voiceRight.lowPart(bodyRight)
-+            val canopyLeft = voiceLeft.highPart(bodyLeft)
-+            val canopyRight = voiceRight.highPart(bodyRight)
++            // Feed the full >150 Hz mix into the shared sphere delay line.
++            domeBufLeft[domeIndex] = bodyLeft
++            domeBufRight[domeIndex] = bodyRight
 +
-+            // Push ear-level mix outward into a static surround ring (no orbiting).
-+            val earMid = (earLeft + earRight) * 0.5f
-+            val earSide = (earLeft - earRight) * 0.5f * sideGain
-+            val wideLeft = earMid + earSide
-+            val wideRight = earMid - earSide
-+            val tapReadL = (domeIndex - domeTapLeft + bufSize) % bufSize
-+            val tapReadR = (domeIndex - domeTapRight + bufSize) % bufSize
-+            val ringLeft = domeBufRight[tapReadL]
-+            val ringRight = domeBufLeft[tapReadR]
-+            domeBufLeft[domeIndex] = wideLeft
-+            domeBufRight[domeIndex] = wideRight
++            var sumL = 0f
++            var sumR = 0f
++            for (k in 0 until SPHERE_SPEAKERS) {
++                val sL = domeBufLeft[(domeIndex - sphereTapsL[k] + bufSize) % bufSize]
++                val sR = domeBufRight[(domeIndex - sphereTapsR[k] + bufSize) % bufSize]
++                val feed = (sL + sR) * 0.5f
++                sumL += feed * sphereGainL[k]
++                sumR += feed * sphereGainR[k]
++            }
 +            domeIndex = (domeIndex + 1) % bufSize
-+            val domeEarLeft = wideLeft + ringLeft * ringMix
-+            val domeEarRight = wideRight + ringRight * ringMix
++            sumL *= norm
++            sumR *= norm
 +
-+            // Lift highs overhead into the dome ceiling.
-+            val upLeft = overheadDipLeft.process(overheadPeakLeft.process(canopyLeft)) * overheadGain
-+            val upRight = overheadDipRight.process(overheadPeakRight.process(canopyRight)) * overheadGain
-+            val canopyMid = (upLeft + upRight) * 0.5f
-+            val canopySide = (upLeft - upRight) * 0.5f * sideGain
-+            val dryLeft = domeEarLeft + canopyMid + canopySide
-+            val dryRight = domeEarRight + canopyMid - canopySide
++            // Two cascaded short all-pass stages per ear fuse the 16 taps smoothly.
++            val dLA = domeApLeftA[domeApIdxLA]
++            val oLA = dLA - sumL
++            domeApLeftA[domeApIdxLA] = sumL + dLA * DOME_AP_GAIN
++            domeApIdxLA = (domeApIdxLA + 1) % domeApLeftA.size
++            val dLB = domeApLeftB[domeApIdxLB]
++            val diffL = dLB - oLA
++            domeApLeftB[domeApIdxLB] = oLA + dLB * DOME_AP_GAIN
++            domeApIdxLB = (domeApIdxLB + 1) % domeApLeftB.size
++
++            val dRA = domeApRightA[domeApIdxRA]
++            val oRA = dRA - sumR
++            domeApRightA[domeApIdxRA] = sumR + dRA * DOME_AP_GAIN
++            domeApIdxRA = (domeApIdxRA + 1) % domeApRightA.size
++            val dRB = domeApRightB[domeApIdxRB]
++            val diffR = dRB - oRA
++            domeApRightB[domeApIdxRB] = oRA + dRB * DOME_AP_GAIN
++            domeApIdxRB = (domeApIdxRB + 1) % domeApRightB.size
++
++            val dryLeft = bodyLeft * dryKeep + diffL * wetSphere
++            val dryRight = bodyRight * dryKeep + diffR * wetSphere
 +
 +            val wetLeft: Float
 +            val wetRight: Float
@@ -1387,14 +1435,20 @@ index 0000000..1334cc4
 +        private const val OVERHEAD_ZENITH_NARROW = 0.65f
 +        private const val OVERHEAD_LIFT = 0.12f
 +        private const val OVERHEAD_UPDATE_FRAMES = 32
-+        /** Static Dome mode: decorrelated Haas taps, side widening, overhead lift. */
-+        private const val DOME_TAP_L_MS = 9.3
-+        private const val DOME_TAP_R_MS = 13.7
-+        private const val DOME_RING_MIX = 0.42f
-+        private const val DOME_SIDE_WIDEN = 0.55f
-+        private const val DOME_OVERHEAD_PEAK_DB = 5.5f
-+        private const val DOME_OVERHEAD_DIP_DB = -2.5f
-+        private const val DOME_OVERHEAD_LIFT = 0.14f
++        /** All-band 16-speaker Fibonacci sphere Dome mode. */
++        private const val SPHERE_SPEAKERS = 16
++        private const val SPHERE_ITD_MS = 0.32
++        private val SPHERE_DELAY_MS = doubleArrayOf(
++            2.3, 3.7, 5.3, 6.7, 8.3, 9.7, 11.3, 12.7,
++            14.3, 15.7, 17.3, 18.7, 20.3, 21.7, 22.9, 24.1,
++        )
++        private const val DOME_AP_A_L_MS = 3.7
++        private const val DOME_AP_A_R_MS = 4.3
++        private const val DOME_AP_B_L_MS = 1.9
++        private const val DOME_AP_B_R_MS = 2.3
++        private const val DOME_AP_GAIN = 0.5f
++        private const val DOME_SPHERE_BLEND = 0.65f
++        private const val DOME_SPHERE_MIX = 0.85f
 +        private const val DOME_WET_BOOST = 1.85f
 +        /** Pre-delay gap between the listener and the room halo (externalization). */
 +        private const val GAP_MS_8D = 12f
@@ -1644,8 +1698,8 @@ index a45a24f..795921c 100644
 +    <string name="pan_space_description">Choose how the music moves around your head. Use headphones or speakers on both sides</string>
 +    <string name="pan_space_centre_description">Locks vocal/mid in the centre and orbits the sides 360° counter-clockwise around your head</string>
 +    <string name="pan_space_eight_d_description">Keeps bass centred and orbits the mix counter-clockwise with an extra gap, open front pass, and back tailing halo</string>
-+    <string name="pan_space_sixteen_d_description">Keeps bass centred, orbits vocals clockwise, low-mids anti-clockwise, and arcs the highs overhead above your head</string>
-+    <string name="pan_space_dome_description">Anchors bass in the centre and surrounds you with everything else from all around and overhead</string>
++    <string name="pan_space_sixteen_d_description">Keeps bass centred, orbits vocals clockwise and overhead above your head, while low-mids and highs orbit anti-clockwise together</string>
++    <string name="pan_space_dome_description">Anchors bass in the centre and places you inside a diffuse 16-speaker sphere playing the rest of the music from every direction</string>
 +    <string name="pan_space_amount">Amount</string>
 +    <string name="pan_space_speed">Turn speed</string>
 +    <string name="pan_space_seconds_per_turn">%1$s s per turn</string>
