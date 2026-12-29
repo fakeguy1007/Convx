@@ -1,0 +1,373 @@
+diff --git a/app/src/main/kotlin/com/convx/music/constants/PreferenceKeys.kt b/app/src/main/kotlin/com/convx/music/constants/PreferenceKeys.kt
+index 31bd017..1f64266 100644
+--- a/app/src/main/kotlin/com/convx/music/constants/PreferenceKeys.kt
++++ b/app/src/main/kotlin/com/convx/music/constants/PreferenceKeys.kt
+@@ -694,6 +694,9 @@ val SheetCornerRadiusKey = floatPreferencesKey("sheetCornerRadius")
+ 
+ /** Off by default. Adds loop rolls, echo tails, and turntable brakes to transitions that may expose a seam. */
+ val CreativeTransitionsEnabledKey = booleanPreferencesKey("creativeTransitionsEnabled")
++
++/** Mix engine with the next track, the same engine Automix uses. Selects the Apple style. */
++val AppleCrossfadeKey = booleanPreferencesKey("appleCrossfadeEnabled")
+ val DjReverbTypeKey = stringPreferencesKey("djReverbType")
+ val DjDelayTypeKey = stringPreferencesKey("djDelayType")
+ val StemQualityKey = stringPreferencesKey("stemQuality")
+diff --git a/app/src/main/kotlin/com/convx/music/data/settings/AppSettings.kt b/app/src/main/kotlin/com/convx/music/data/settings/AppSettings.kt
+index 92c2ff8..d92ed50 100644
+--- a/app/src/main/kotlin/com/convx/music/data/settings/AppSettings.kt
++++ b/app/src/main/kotlin/com/convx/music/data/settings/AppSettings.kt
+@@ -9,6 +9,8 @@ object AppSettings {
+     val crossfadeSeconds get() = PlaybackSettings.crossfadeSeconds
+     val playbackSpeed get() = PlaybackSettings.playbackSpeed
+     val smartFadeEnabled get() = PlaybackSettings.smartFadeEnabled
++    val creativeTransitions get() = PlaybackSettings.creativeTransitions
++    val appleCrossfade get() = PlaybackSettings.appleCrossfade
+     val smartMixInProgress get() = PlaybackSettings.smartMixInProgress
+     val smartTransitionWindow get() = PlaybackSettings.smartTransitionWindow
+     val smartAnalysis get() = PlaybackSettings.smartAnalysis
+diff --git a/app/src/main/kotlin/com/convx/music/data/settings/PlaybackSettings.kt b/app/src/main/kotlin/com/convx/music/data/settings/PlaybackSettings.kt
+index 4ef22dc..42712be 100644
+--- a/app/src/main/kotlin/com/convx/music/data/settings/PlaybackSettings.kt
++++ b/app/src/main/kotlin/com/convx/music/data/settings/PlaybackSettings.kt
+@@ -8,6 +8,8 @@ object PlaybackSettings {
+     val playbackSpeed = androidx.compose.runtime.mutableFloatStateOf(1f)
+     val crossfadeSeconds = androidx.compose.runtime.mutableFloatStateOf(0f)
+     val smartFadeEnabled = androidx.compose.runtime.mutableStateOf(true)
++    val creativeTransitions = androidx.compose.runtime.mutableStateOf(false)
++    val appleCrossfade = androidx.compose.runtime.mutableStateOf(false)
+     val smartMixInProgress = androidx.compose.runtime.mutableStateOf(false)
+     val smartTransitionWindow = androidx.compose.runtime.mutableStateOf<TransitionWindow?>(null)
+     val smartAnalysis = androidx.compose.runtime.mutableStateOf(SmartAnalysis())
+diff --git a/app/src/main/kotlin/com/convx/music/playback/CrossfadeController.kt b/app/src/main/kotlin/com/convx/music/playback/CrossfadeController.kt
+index e504caa..8e953e1 100644
+--- a/app/src/main/kotlin/com/convx/music/playback/CrossfadeController.kt
++++ b/app/src/main/kotlin/com/convx/music/playback/CrossfadeController.kt
+@@ -74,6 +74,8 @@ class CrossfadeController(
+ 
+     private var smartFadeActive = false
+ 
++    private var appleFadeActive = false
++
+     private var incomingCueTimeMs: Long = 0L
+ 
+     private var incomingPlaybackRate: Double = 1.0
+@@ -252,8 +254,10 @@ class CrossfadeController(
+             warmUpcoming()
+         }
+ 
+-        if (AppSettings.smartFadeEnabled.value) {
+-            considerSmartTransition(duration)
++        // The Apple option runs the same mix engine as Automix; only the setting differs.
++        val apple = AppSettings.appleCrossfade.value
++        if (apple || AppSettings.smartFadeEnabled.value) {
++            considerMixTransition(duration, apple = apple)
+             return
+         }
+ 
+@@ -267,7 +271,12 @@ class CrossfadeController(
+         begin(fade, endMs = duration, smart = false)
+     }
+ 
+-    private fun considerSmartTransition(duration: Long) {
++    /**
++     * Plans a mix into the next track: tempo match, beat alignment, cue point, filter
++     * sweep and bass handover. The Apple option uses this same engine, so it sounds like
++     * Automix. Same-album tracks in album order still play without a mix.
++     */
++    private fun considerMixTransition(duration: Long, apple: Boolean) {
+         val player = active()
+         val currentItem = player.currentMediaItem ?: return
+         val nextIndex = player.nextMediaItemIndex
+@@ -322,12 +331,14 @@ class CrossfadeController(
+ 
+         val transitionStartMs = (plan.transitionStart * 1000).roundToLong()
+         val remaining = transitionStartMs - player.currentPosition
+-        if (remaining > ARM_LEAD_MS) return
++        // The Apple option loads the incoming stream well before the mix window opens.
++        if (remaining > if (apple) APPLE_PREP_LEAD_MS else ARM_LEAD_MS) return
+ 
+         begin(
+             fade,
+             endMs = (plan.transitionEnd * 1000).roundToLong(),
+             smart = true,
++            apple = apple,
+             cueTimeMs = (plan.incomingCueTime * 1000).roundToLong(),
+             playbackRate = plan.incomingPlaybackRate,
+             renderStyle = Render(
+@@ -416,6 +427,7 @@ class CrossfadeController(
+         fade: Long,
+         endMs: Long,
+         smart: Boolean,
++        apple: Boolean = false,
+         cueTimeMs: Long = 0L,
+         playbackRate: Double = 1.0,
+         renderStyle: Render = Render(),
+@@ -427,16 +439,15 @@ class CrossfadeController(
+         val nextIndex = out.nextMediaItemIndex
+         if (nextIndex == C.INDEX_UNSET) return false
+ 
+-        val outgoingMediaId = out.currentMediaItem?.mediaId
+-        val incomingMediaId = out.getMediaItemAt(nextIndex).mediaId
+         val djPlan = djEngine?.planTransition(
+-            outgoingMediaId,
+-            incomingMediaId,
++            out.currentMediaItem?.mediaId,
++            out.getMediaItemAt(nextIndex).mediaId,
+             out.duration.takeIf { it != C.TIME_UNSET } ?: 0L,
+         )
+         fadeMs = fade
+         fadeEndMs = endMs
+         smartFadeActive = smart
++        appleFadeActive = apple
+         incomingCueTimeMs = cueTimeMs.coerceAtLeast(0L)
+         val requestedRate = djPlan?.takeIf { it.tier != DjMixTier.PLAIN_CROSSFADE }
+             ?.incomingSpeedAdjustment?.toDouble() ?: playbackRate
+@@ -453,10 +464,10 @@ class CrossfadeController(
+ 
+         Log.d(
+             TAG,
+-            "arm ${if (smart) "smart" else "standard"} fade=${fade}ms end=${endMs}ms " +
+-                "cue=${incomingCueTimeMs}ms rate=$incomingPlaybackRate at=${out.currentPosition}ms " +
+-                "style=${render.style} bassSwap=${render.bassSwap}@${render.bassSwapFraction} " +
+-                "sweep=${render.filterSweep}",
++            "arm ${when { apple -> "apple"; smart -> "smart"; else -> "standard" }} " +
++                "fade=${fade}ms end=${endMs}ms cue=${incomingCueTimeMs}ms rate=$incomingPlaybackRate " +
++                "at=${out.currentPosition}ms style=${render.style} " +
++                "bassSwap=${render.bassSwap}@${render.bassSwapFraction} sweep=${render.filterSweep}",
+         )
+ 
+         into.skipSilenceEnabled = out.skipSilenceEnabled
+@@ -478,14 +489,22 @@ class CrossfadeController(
+         if (!stillWorthFading()) return bail()
+         if (!out.playWhenReady) return bail()
+ 
+-        val expired = SystemClock.elapsedRealtime() > armDeadline
+-        val ready = into.playbackState == Player.STATE_READY
++        val atFadePoint = fadeEndMs <= 0L || fadeEndMs - out.currentPosition <= fadeMs
+ 
+-        if (expired && !ready) return bail()
++        // A deck prepared far ahead is left loading until the mix window opens.
++        if (!atFadePoint) {
++            if (SystemClock.elapsedRealtime() > armDeadline) {
++                armDeadline = SystemClock.elapsedRealtime() + ARM_TIMEOUT_MS
++            }
++            return
++        }
+ 
+-        val atFadePoint = fadeEndMs <= 0L || fadeEndMs - out.currentPosition <= fadeMs
+-        if (!atFadePoint) return
+-        if (ready) startFade()
++        val ready = into.playbackState == Player.STATE_READY
++        if (!ready) {
++            if (SystemClock.elapsedRealtime() > armDeadline) bail()
++            return
++        }
++        startFade()
+     }
+ 
+     private fun startFade() {
+@@ -545,10 +564,10 @@ class CrossfadeController(
+         djEngine?.driveTransitionEffects(outgoingPlayer, incomingPlayer, fadeProgress)
+         recoverTempo(incomingPlayer, fadeProgress)
+ 
+-        val settingSwitchedOff = if (smartFadeActive) {
+-            !AppSettings.smartFadeEnabled.value
+-        } else {
+-            configuredFadeMs() <= 0L
++        val settingSwitchedOff = when {
++            smartFadeActive -> !AppSettings.smartFadeEnabled.value
++            appleFadeActive -> !appleMixOn()
++            else -> configuredFadeMs() <= 0L
+         }
+         val done = fadeProgress >= 1f ||
+             outgoingPlayer.playbackState == Player.STATE_ENDED ||
+@@ -629,12 +648,18 @@ class CrossfadeController(
+         queuedItemCount = 0
+         incomingCueTimeMs = 0L
+         incomingPlaybackRate = 1.0
++        smartFadeActive = false
++        appleFadeActive = false
+         djEngine?.clearActivePlan()
+         phase = Phase.IDLE
+     }
+ 
+     private fun stillWorthFading(): Boolean {
+-        val stillOn = if (smartFadeActive) AppSettings.smartFadeEnabled.value else configuredFadeMs() > 0L
++        val stillOn = when {
++            smartFadeActive -> AppSettings.smartFadeEnabled.value
++            appleFadeActive -> appleMixOn()
++            else -> configuredFadeMs() > 0L
++        }
+         return stillOn && (outgoing ?: active()).hasNextMediaItem()
+     }
+ 
+@@ -744,10 +769,14 @@ class CrossfadeController(
+             incomingPlaybackRate != 1.0
+         )
+ 
++    // Equal power keeps the loudness steady in the middle of the fade.
+     private fun riseGain(progress: Float): Float = CrossfadeEnvelope.incomingGain(progress)
+ 
+     private fun fallGain(progress: Float): Float = CrossfadeEnvelope.outgoingGain(progress)
+ 
++    /** The Apple option stays valid while it is on; its length comes from the plan. */
++    private fun appleMixOn(): Boolean = AppSettings.appleCrossfade.value
++
+     private companion object {
+         const val TAG = "ConvxCrossfade"
+ 
+@@ -759,6 +788,9 @@ class CrossfadeController(
+ 
+         const val ARM_LEAD_MS = 4_000L
+ 
++        /** The Apple option starts buffering the next stream this long before the mix. */
++        const val APPLE_PREP_LEAD_MS = 35_000L
++
+         val MEASURED_ENOUGH_TO_ENTER_ON = setOf(
+             TrackAnalysisState.ANALYSED,
+             TrackAnalysisState.REFINING,
+diff --git a/app/src/main/kotlin/com/convx/music/playback/MusicService.kt b/app/src/main/kotlin/com/convx/music/playback/MusicService.kt
+index 30c3f10..a763bbc 100644
+--- a/app/src/main/kotlin/com/convx/music/playback/MusicService.kt
++++ b/app/src/main/kotlin/com/convx/music/playback/MusicService.kt
+@@ -113,6 +113,7 @@ import com.convx.music.constants.TidalQualityKey
+ import com.convx.music.constants.TidalInstanceUrlKey
+ import com.convx.music.constants.AutoLoadMoreKey
+ import com.convx.music.constants.AutoSkipNextOnErrorKey
++import com.convx.music.constants.AppleCrossfadeKey
+ import com.convx.music.constants.AutoDjMixingEnabledKey
+ import com.convx.music.constants.CreativeTransitionsEnabledKey
+ import com.convx.music.constants.DjReverbTypeKey
+@@ -1142,6 +1143,7 @@ class MusicService :
+         val enabled: Boolean,
+         val durationSeconds: Float,
+         val autoMix: Boolean,
++        val apple: Boolean,
+         val creative: Boolean,
+         val reverb: ReverbType,
+         val delay: DelayType,
+@@ -1150,13 +1152,16 @@ class MusicService :
+     private fun observeTransitionPreferences() {
+         dataStore.data.map { prefs ->
+             val enabled = (prefs[CrossfadeEnabledKey] ?: false) && !(prefs[BitPerfectKey] ?: false)
+-            val autoMix = enabled && (prefs[AutoDjMixingEnabledKey] ?: false)
++            // Apple crossfade and Automix are separate styles; Apple wins if both are on.
++            val apple = enabled && (prefs[AppleCrossfadeKey] ?: false)
++            val autoMix = enabled && !apple && (prefs[AutoDjMixingEnabledKey] ?: false)
+             val seconds = (prefs[CrossfadeDurationKey] ?: DEFAULT_CROSSFADE_SECONDS)
+                 .takeIf { it.isFinite() } ?: DEFAULT_CROSSFADE_SECONDS
+             TransitionPreferences(
+                 enabled = enabled,
+                 durationSeconds = seconds.coerceIn(1f, 12f),
+                 autoMix = autoMix,
++                apple = apple,
+                 creative = autoMix && (prefs[CreativeTransitionsEnabledKey] ?: false),
+                 reverb = prefs[DjReverbTypeKey].toEnum(ReverbType.AUTO),
+                 delay = prefs[DjDelayTypeKey].toEnum(DelayType.AUTO),
+@@ -1164,8 +1169,11 @@ class MusicService :
+         }.distinctUntilChanged().collect(scope) { preferences ->
+             AppSettings.crossfadeSeconds.floatValue = if (preferences.enabled) preferences.durationSeconds else 0f
+             AppSettings.smartFadeEnabled.value = preferences.autoMix
+-            if (!preferences.autoMix) trackAnalyzer?.cancelPending()
+-            djEngine.enabled = preferences.autoMix
++            AppSettings.appleCrossfade.value = preferences.apple
++            AppSettings.creativeTransitions.value = preferences.creative
++            if (!preferences.autoMix && !preferences.apple) trackAnalyzer?.cancelPending()
++            // The Apple option runs the same engine, so it needs the analyzer and the mix plan.
++            djEngine.enabled = preferences.autoMix || preferences.apple
+             djEngine.creativeEnabled = preferences.creative
+             djEngine.reverbType = preferences.reverb
+             djEngine.delayType = preferences.delay
+diff --git a/app/src/main/kotlin/com/convx/music/ui/screens/settings/SongTransitionsScreen.kt b/app/src/main/kotlin/com/convx/music/ui/screens/settings/SongTransitionsScreen.kt
+index b7d4c94..0278b0b 100644
+--- a/app/src/main/kotlin/com/convx/music/ui/screens/settings/SongTransitionsScreen.kt
++++ b/app/src/main/kotlin/com/convx/music/ui/screens/settings/SongTransitionsScreen.kt
+@@ -29,6 +29,7 @@ import androidx.compose.ui.res.stringResource
+ import androidx.compose.ui.unit.dp
+ import androidx.navigation.NavController
+ import com.convx.music.R
++import com.convx.music.constants.AppleCrossfadeKey
+ import com.convx.music.constants.AutoDjMixingEnabledKey
+ import com.convx.music.constants.CreativeTransitionsEnabledKey
+ import com.convx.music.constants.CrossfadeDurationKey
+@@ -73,6 +74,7 @@ private const val MaxFadeSeconds = 12f
+ fun SongTransitionsScreen(navController: NavController) {
+     val (enabled, onEnabledChange) = rememberPreference(CrossfadeEnabledKey, defaultValue = false)
+     val (autoMix, onAutoMixChange) = rememberPreference(AutoDjMixingEnabledKey, defaultValue = false)
++    val (apple, onAppleChange) = rememberPreference(AppleCrossfadeKey, defaultValue = false)
+     val (duration, onDurationChange) = rememberPreference(CrossfadeDurationKey, defaultValue = 5f)
+     val (creative, onCreativeChange) = rememberPreference(CreativeTransitionsEnabledKey, defaultValue = false)
+     val (bitPerfect) = rememberPreference(BitPerfectKey, false)
+@@ -81,6 +83,7 @@ fun SongTransitionsScreen(navController: NavController) {
+     var showReverbDialog by rememberSaveable { mutableStateOf(false) }
+     var showDelayDialog by rememberSaveable { mutableStateOf(false) }
+     val transitionsAvailable = enabled && !bitPerfect
++    val autoMixActive = autoMix && !apple
+     val context = androidx.compose.ui.platform.LocalContext.current
+     val database = com.convx.music.LocalDatabase.current.get()
+     val analysis by LibraryAnalysis.progress.collectAsStateWithLifecycle()
+@@ -234,9 +237,19 @@ fun SongTransitionsScreen(navController: NavController) {
+                             title = { Text(stringResource(R.string.transition_automix)) },
+                             description = { Text(stringResource(R.string.transition_automix_desc)) },
+                             enabled = transitionsAvailable,
+-                            trailingContent = { if (transitionsAvailable && autoMix) CheckMark() else Spacer(Modifier.size(24.dp)) },
++                            trailingContent = { if (transitionsAvailable && autoMixActive) CheckMark() else Spacer(Modifier.size(24.dp)) },
+                             onClick = if (transitionsAvailable) {
+-                                { onAutoMixChange(true) }
++                                { onAppleChange(false); onAutoMixChange(true) }
++                            } else null,
++                        ),
++                        IosSettingsItem(
++                            icon = painterResource(R.drawable.ic_queue_crossfade),
++                            title = { Text(stringResource(R.string.transition_apple)) },
++                            description = { Text(stringResource(R.string.transition_apple_desc)) },
++                            enabled = transitionsAvailable,
++                            trailingContent = { if (transitionsAvailable && apple) CheckMark() else Spacer(Modifier.size(24.dp)) },
++                            onClick = if (transitionsAvailable) {
++                                { onAutoMixChange(false); onAppleChange(true) }
+                             } else null,
+                         ),
+                         IosSettingsItem(
+@@ -244,15 +257,15 @@ fun SongTransitionsScreen(navController: NavController) {
+                             title = { Text(stringResource(R.string.crossfade)) },
+                             description = { Text(stringResource(R.string.transition_crossfade_desc)) },
+                             enabled = transitionsAvailable,
+-                            trailingContent = { if (transitionsAvailable && !autoMix) CheckMark() else Spacer(Modifier.size(24.dp)) },
++                            trailingContent = { if (transitionsAvailable && !autoMixActive && !apple) CheckMark() else Spacer(Modifier.size(24.dp)) },
+                             onClick = if (transitionsAvailable) {
+-                                { onAutoMixChange(false) }
++                                { onAppleChange(false); onAutoMixChange(false) }
+                             } else null,
+                         ),
+                     ),
+                 )
+ 
+-                if (transitionsAvailable && autoMix) {
++                if (transitionsAvailable && autoMixActive) {
+                     Spacer(Modifier.height(16.dp))
+                     IosSettingsGroup(
+                         items = listOf(
+@@ -401,7 +414,7 @@ fun SongTransitionsScreen(navController: NavController) {
+                     }
+                 }
+ 
+-                if (transitionsAvailable && !autoMix) {
++                if (transitionsAvailable && !autoMixActive) {
+                     Spacer(Modifier.height(16.dp))
+                     val seconds = duration.coerceIn(MinFadeSeconds, MaxFadeSeconds)
+                     IosSettingsGroup(
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 0636e6d..0f210eb 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -769,7 +769,9 @@
+     <string name="song_transitions_desc">Beginnings and endings of songs blend together. Albums and some genres still play without transitions.</string>
+     <string name="transition_style">Transition style</string>
+     <string name="transition_automix">AutoMix</string>
+-    <string name="transition_automix_desc">Songs transition at the perfect moment, based on analysis of the tempo and beats of the music.</string>
++    <string name="transition_automix_desc">Transitions made at the best moment, using an analysis of the tempo and beat of the songs. Creative transitions adds effects.</string>
++    <string name="transition_apple">Apple auto mix</string>
++    <string name="transition_apple_desc">Mixes two songs like Apple Music AutoMix: tempo match, beat alignment, filter and bass handover. Songs from the same album play without a mix, in album order.</string>
+     <string name="transition_crossfade_desc">Simple song transitions from one to the next for a set duration.</string>
+     <string name="transition_off">Off</string>
+     <string name="no_playlists">No Playlists</string>
