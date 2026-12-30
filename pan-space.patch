@@ -337,7 +337,7 @@ new file mode 100644
 index 0000000..1334cc4
 --- /dev/null
 +++ b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceEngine.kt
-@@ -0,0 +1,1261 @@
+@@ -0,0 +1,1266 @@
 +/**
 + * Convx Project (C) 2026
 + * Licensed under GPL-3.0 | See git history for contributors
@@ -795,10 +795,10 @@ index 0000000..1334cc4
 +            val useFastMid = stemMode == PanSpaceStemMode.FAST_MID || stemMode == PanSpaceStemMode.DEMUCS
 +            val vMid = (voiceLeftBand + voiceRightBand) * 0.5f
 +            val vSide = (voiceLeftBand - voiceRightBand) * 0.5f
-+            val orbVocalL = if (useFastMid) vMid else voiceLeftBand
-+            val orbVocalR = if (useFastMid) vMid else voiceRightBand
-+            val sideRestL = if (useFastMid) vSide else 0f
-+            val sideRestR = if (useFastMid) -vSide else 0f
++            val orbVocalL = if (useFastMid) vMid * FAST_MID_VOCAL_GAIN else voiceLeftBand
++            val orbVocalR = if (useFastMid) vMid * FAST_MID_VOCAL_GAIN else voiceRightBand
++            val sideRestL = if (useFastMid) vSide * FAST_MID_SIDE_GAIN else 0f
++            val sideRestR = if (useFastMid) -vSide * FAST_MID_SIDE_GAIN else 0f
 +
 +            // Outer ring + overhead arc: Vocal orbits clockwise AND rises above the head.
 +            val elevation = ((elevImaginary.toFloat() + 1f) * 0.5f).coerceIn(0f, 1f)
@@ -826,9 +826,9 @@ index 0000000..1334cc4
 +            )
 +            val overheadGain = 1f + OVERHEAD_LIFT * elevation * depth
 +
-+            // Inner ring: Low-mid + extracted stereo sides (anti-clockwise, gently dipped for contrast).
-+            val dippedRestL = musicDipLeft.process(lowMidLeft + sideRestL)
-+            val dippedRestR = musicDipRight.process(lowMidRight + sideRestR)
++            // Inner ring: Low-mid (anti-clockwise, gently dipped for contrast).
++            val dippedRestL = musicDipLeft.process(lowMidLeft)
++            val dippedRestR = musicDipRight.process(lowMidRight)
 +            restSpatializer.process(
 +                dippedRestL,
 +                dippedRestR,
@@ -836,10 +836,10 @@ index 0000000..1334cc4
 +                secondImaginary.toFloat(),
 +                depth * LOW_DEPTH_SCALE,
 +            )
-+            // Middle ring: Highs orbit anti-clockwise together with low-mids
++            // Middle ring: Highs + boosted extracted stereo sides orbit anti-clockwise together.
 +            airSpatializer.process(
-+                highsLeft,
-+                highsRight,
++                highsLeft + musicDipLeft.process(sideRestL),
++                highsRight + musicDipRight.process(sideRestR),
 +                airReal.toFloat(),
 +                airImaginary.toFloat(),
 +                depth * HIGH_DEPTH_SCALE,
@@ -1017,8 +1017,9 @@ index 0000000..1334cc4
 +                wetRight = 0f
 +            }
 +
-+            pcm[index] = toPcm16(dryLeft + bass + wetLeft)
-+            pcm[index + 1] = toPcm16(dryRight + bass + wetRight)
++            val solidBass = bass * (1f + (DOME_BASS_GAIN - 1f) * depth)
++            pcm[index] = toPcm16(dryLeft + solidBass + wetLeft)
++            pcm[index + 1] = toPcm16(dryRight + solidBass + wetRight)
 +            index += 2
 +        }
 +    }
@@ -1549,6 +1550,9 @@ index 0000000..1334cc4
 +        private const val VOCAL_DEPTH_SCALE = 1.0f
 +        private const val HIGH_DEPTH_SCALE = 0.75f
 +        private const val LOW_DEPTH_SCALE = 0.45f
++        /** Gains making FAST_MID vocal/side separation clearly distinct from raw band split. */
++        private const val FAST_MID_VOCAL_GAIN = 1.15f
++        private const val FAST_MID_SIDE_GAIN = 1.65f
 +        /** Tonal separation between 16D vocal orb (+2 dB) and music orb (-1.5 dB). */
 +        private const val VOCAL_FOCUS_HZ = 3_000f
 +        private const val VOCAL_FOCUS_Q = 1.1f
@@ -1577,6 +1581,7 @@ index 0000000..1334cc4
 +        private const val DOME_OVERHEAD_PEAK_DB = 5.5f
 +        private const val DOME_OVERHEAD_DIP_DB = -2.5f
 +        private const val DOME_OVERHEAD_LIFT = 0.14f
++        private const val DOME_BASS_GAIN = 1.65f
 +        private const val DOME_WET_BOOST = 1.85f
 +        /** Pre-delay gap between the listener and the room halo (externalization). */
 +        private const val GAP_MS_8D = 12f
@@ -1880,7 +1885,7 @@ index a45a24f..795921c 100644
 +    <string name="pan_space_stem_mode">16D vocal split</string>
 +    <string name="pan_space_stem_off">Bands</string>
 +    <string name="pan_space_stem_fast">Fast Mid</string>
-+    <string name="pan_space_stem_demucs">Demucs</string>
++    <string name="pan_space_stem_demucs">Demucs (fallback)</string>
 +
      <!-- Spatial audio -->
      <string name="spatial_audio">Spatial audio</string>
