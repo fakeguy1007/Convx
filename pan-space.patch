@@ -2,7 +2,7 @@ diff --git a/app/src/main/kotlin/com/convx/music/constants/PreferenceKeys.kt b/a
 index cac9978..2cc9c4d 100644
 --- a/app/src/main/kotlin/com/convx/music/constants/PreferenceKeys.kt
 +++ b/app/src/main/kotlin/com/convx/music/constants/PreferenceKeys.kt
-@@ -202,6 +202,15 @@ val SpatialAudioKey = booleanPreferencesKey("spatialAudio")
+@@ -202,6 +202,19 @@ val SpatialAudioKey = booleanPreferencesKey("spatialAudio")
  /** Center-channel reduction for a stereo karaoke mix. */
  val VocalSuppressionKey = floatPreferencesKey("vocalSuppression")
  
@@ -14,6 +14,10 @@ index cac9978..2cc9c4d 100644
 +val PanSpaceRateKey = floatPreferencesKey("panSpaceRate")
 +/** Optional stereo room reverb around the orbiting sound (off by default). */
 +val PanSpaceReverbKey = booleanPreferencesKey("panSpaceReverb")
++/** How strong the optional room reverb is, 0..1. */
++val PanSpaceReverbAmountKey = floatPreferencesKey("panSpaceReverbAmount")
++/** 16D stem-split source ([com.convx.music.playback.audio.PanSpaceStemMode]): OFF, FAST_MID or DEMUCS. */
++val PanSpaceStemModeKey = stringPreferencesKey("panSpaceStemMode")
 +
  // JioSaavn streaming
  val EnableSaavnStreamingKey = booleanPreferencesKey("enableSaavnStreaming")
@@ -22,28 +26,31 @@ diff --git a/app/src/main/kotlin/com/convx/music/playback/MusicService.kt b/app/
 index dc35b91..e4f22b3 100644
 --- a/app/src/main/kotlin/com/convx/music/playback/MusicService.kt
 +++ b/app/src/main/kotlin/com/convx/music/playback/MusicService.kt
-@@ -166,6 +166,10 @@ import com.convx.music.constants.PreventDuplicateTracksInQueueKey
+@@ -166,6 +166,12 @@ import com.convx.music.constants.PreventDuplicateTracksInQueueKey
  import com.convx.music.constants.SimilarContent
  import com.convx.music.constants.SkipSilenceInstantKey
  import com.convx.music.constants.BitPerfectKey
 +import com.convx.music.constants.PanSpaceAmountKey
 +import com.convx.music.constants.PanSpaceModeKey
 +import com.convx.music.constants.PanSpaceRateKey
++import com.convx.music.constants.PanSpaceReverbAmountKey
 +import com.convx.music.constants.PanSpaceReverbKey
++import com.convx.music.constants.PanSpaceStemModeKey
  import com.convx.music.constants.SpatialAudioKey
  import com.convx.music.constants.VocalSuppressionKey
  import com.convx.music.constants.SkipSilenceKey
-@@ -217,6 +220,9 @@ import com.convx.music.playback.audio.DjMixPlan
+@@ -217,6 +220,10 @@ import com.convx.music.playback.audio.DjMixPlan
  import com.convx.music.playback.audio.DjMixTier
  import com.convx.music.playback.audio.LosslessStallWatchdogAudioProcessor
  import com.convx.music.playback.audio.SilenceDetectorAudioProcessor
 +import com.convx.music.playback.audio.PanSpaceAudioProcessor
 +import com.convx.music.playback.audio.PanSpaceEngine
 +import com.convx.music.playback.audio.PanSpaceMode
++import com.convx.music.playback.audio.PanSpaceStemMode
  import com.convx.music.playback.audio.SpatialAudioProcessor
  import com.convx.music.playback.audio.VocalSuppressionAudioProcessor
  import com.convx.music.playback.queues.EmptyQueue
-@@ -413,6 +419,10 @@ class MusicService :
+@@ -413,6 +419,12 @@ class MusicService :
      private var cachedBitPerfect = false
      private var cachedOffloadEnabled = false
      private var cachedSpatialAudio = false
@@ -51,6 +58,8 @@ index dc35b91..e4f22b3 100644
 +    private var cachedPanSpaceAmount = 0f
 +    private var cachedPanSpaceRate = PanSpaceEngine.DEFAULT_RATE_HZ
 +    private var cachedPanSpaceReverb = false
++    private var cachedPanSpaceReverbAmount = 0.5f
++    private var cachedPanSpaceStemMode = PanSpaceStemMode.OFF
      private var cachedVocalSuppression = 0f
  
      private var crossfade: CrossfadeController? = null
@@ -70,7 +79,7 @@ index dc35b91..e4f22b3 100644
                  audioEffects.applyVocalSuppression()
  
                  if (bitPerfect) {
-@@ -954,6 +965,38 @@ class MusicService :
+@@ -954,6 +965,54 @@ class MusicService :
                  audioEffects.applySpatialAudio()
              }
  
@@ -106,10 +115,26 @@ index dc35b91..e4f22b3 100644
 +                audioEffects.applyPanSpace()
 +            }
 +
++        dataStore.data
++            .map { it[PanSpaceReverbAmountKey] ?: 0.5f }
++            .distinctUntilChanged()
++            .collectLatest(scope) { amount ->
++                cachedPanSpaceReverbAmount = amount.coerceIn(0f, 1f)
++                audioEffects.applyPanSpace()
++            }
++
++        dataStore.data
++            .map { it[PanSpaceStemModeKey].toEnum(PanSpaceStemMode.OFF) }
++            .distinctUntilChanged()
++            .collectLatest(scope) { stemMode ->
++                cachedPanSpaceStemMode = stemMode
++                audioEffects.applyPanSpace()
++            }
++
          dataStore.data
              .map { it[VocalSuppressionKey] ?: 0f }
              .distinctUntilChanged()
-@@ -1426,17 +1461,22 @@ class MusicService :
+@@ -1426,17 +1461,24 @@ class MusicService :
          val djDelay = DelayAudioProcessor()
          val djAmbience = DjAmbienceAudioProcessor()
          val spatialProcessor = SpatialAudioProcessor()
@@ -122,6 +147,8 @@ index dc35b91..e4f22b3 100644
 +        panSpaceProcessor.amount = cachedPanSpaceAmount
 +        panSpaceProcessor.rateHz = cachedPanSpaceRate
 +        panSpaceProcessor.reverbEnabled = cachedPanSpaceReverb && !cachedBitPerfect
++        panSpaceProcessor.reverbAmount = cachedPanSpaceReverbAmount
++        panSpaceProcessor.stemMode = cachedPanSpaceStemMode
          vocalSuppressionProcessor.amount = if (cachedBitPerfect) 0f else cachedVocalSuppression
  
          val player = ExoPlayer.Builder(this)
@@ -149,7 +176,7 @@ index dc35b91..e4f22b3 100644
          playerVocalSuppressionProcessors.remove(target)
          target.release()
      }
-@@ -2499,6 +2540,17 @@ class MusicService :
+@@ -2499,6 +2540,19 @@ class MusicService :
              playerSpatialProcessors.values.forEach { it.enabled = on }
          }
  
@@ -161,6 +188,8 @@ index dc35b91..e4f22b3 100644
 +                processor.amount = cachedPanSpaceAmount
 +                processor.rateHz = cachedPanSpaceRate
 +                processor.reverbEnabled = cachedPanSpaceReverb && !cachedBitPerfect
++                processor.reverbAmount = cachedPanSpaceReverbAmount
++                processor.stemMode = cachedPanSpaceStemMode
 +            }
 +        }
 +
@@ -188,7 +217,7 @@ new file mode 100644
 index 0000000..cc23330
 --- /dev/null
 +++ b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceAudioProcessor.kt
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,114 @@
 +/**
 + * Convx Project (C) 2026
 + * Licensed under GPL-3.0 | See git history for contributors
@@ -225,6 +254,12 @@ index 0000000..cc23330
 +    @Volatile
 +    var reverbEnabled: Boolean = false
 +
++    @Volatile
++    var reverbAmount: Float = 0.5f
++
++    @Volatile
++    var stemMode: PanSpaceStemMode = PanSpaceStemMode.OFF
++
 +    private val engine = PanSpaceEngine()
 +    private var samples = ShortArray(0)
 +    private var borrowedOutput = AudioProcessor.EMPTY_BUFFER
@@ -258,6 +293,8 @@ index 0000000..cc23330
 +        engine.amount = amount
 +        engine.rateHz = rateHz
 +        engine.reverbEnabled = reverbEnabled
++        engine.reverbAmount = reverbAmount
++        engine.stemMode = stemMode
 +        if (!engine.isAudible() || inputAudioFormat.encoding != C.ENCODING_PCM_16BIT ||
 +            inputAudioFormat.channelCount != 2 || inputAudioFormat.sampleRate <= 0
 +        ) {
@@ -300,7 +337,7 @@ new file mode 100644
 index 0000000..1334cc4
 --- /dev/null
 +++ b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceEngine.kt
-@@ -0,0 +1,1170 @@
+@@ -0,0 +1,1261 @@
 +/**
 + * Convx Project (C) 2026
 + * Licensed under GPL-3.0 | See git history for contributors
@@ -335,6 +372,18 @@ index 0000000..1334cc4
 +
 +    /** Anchors bass at the centre and places everything else in a static 360° + overhead dome. */
 +    DOME,
++}
++
++/** How [PanSpaceMode.SIXTEEN_D] separates the vocal orb from the music orb. */
++enum class PanSpaceStemMode {
++    /** Standard LR4 band split (220 Hz–4.2 kHz for the vocal orb). */
++    OFF,
++
++    /** Inbuilt real-time Mid/Side + band vocal extractor (zero extra files). */
++    FAST_MID,
++
++    /** Uses pre-split Demucs stems via [PanSpaceEngine.processStems], falling back to [FAST_MID]. */
++    DEMUCS,
 +}
 +
 +/**
@@ -408,6 +457,15 @@ index 0000000..1334cc4
 +            field = value
 +        }
 +
++    /** How strong the optional room reverb is: 0 (silent) to 1 (2x default wash). */
++    var reverbAmount: Float = 0.5f
++        set(value) {
++            field = if (value.isFinite()) value.coerceIn(0f, 1f) else 0.5f
++        }
++
++    /** Stem-separation source for [PanSpaceMode.SIXTEEN_D]. */
++    var stemMode: PanSpaceStemMode = PanSpaceStemMode.OFF
++
 +    /**
 +     * How much the orbit speed may drift at random: 0 turns the drift off, 1 is the normal
 +     * drift. Mostly for tests that need an exact speed.
@@ -435,22 +493,20 @@ index 0000000..1334cc4
 +    private val overheadDipRight = Biquad()
 +    private var overheadCounter = 0
 +
-+    /** 16-speaker Fibonacci sphere delay line and all-pass diffusers for [PanSpaceMode.DOME]. */
++    /** Tonal-contrast filters to separate the 16D vocal orb from the music orb. */
++    private val vocalFocusLeft = Biquad()
++    private val vocalFocusRight = Biquad()
++    private val musicDipLeft = Biquad()
++    private val musicDipRight = Biquad()
++
++    /** Short decorrelated Haas delay lines for the 3-layer static Dome sphere. */
 +    private var domeBufLeft = FloatArray(0)
 +    private var domeBufRight = FloatArray(0)
 +    private var domeIndex = 0
-+    private var sphereTapsL = IntArray(SPHERE_SPEAKERS)
-+    private var sphereTapsR = IntArray(SPHERE_SPEAKERS)
-+    private var sphereGainL = FloatArray(SPHERE_SPEAKERS)
-+    private var sphereGainR = FloatArray(SPHERE_SPEAKERS)
-+    private var domeApLeftA = FloatArray(0)
-+    private var domeApRightA = FloatArray(0)
-+    private var domeApLeftB = FloatArray(0)
-+    private var domeApRightB = FloatArray(0)
-+    private var domeApIdxLA = 0
-+    private var domeApIdxRA = 0
-+    private var domeApIdxLB = 0
-+    private var domeApIdxRB = 0
++    private var domeTapLeft = 0
++    private var domeTapRight = 0
++    private var domeLowTapLeft = 0
++    private var domeLowTapRight = 0
 +
 +    /** Slow random speed drift of the orbit, kept between blocks. */
 +    private var spin = 1f
@@ -499,19 +555,15 @@ index 0000000..1334cc4
 +        overheadDipLeft.reset()
 +        overheadDipRight.reset()
 +        overheadCounter = 0
++        vocalFocusLeft.reset()
++        vocalFocusRight.reset()
++        musicDipLeft.reset()
++        musicDipRight.reset()
 +        if (domeBufLeft.isNotEmpty()) {
 +            domeBufLeft.fill(0f)
 +            domeBufRight.fill(0f)
 +        }
-+        if (domeApLeftA.isNotEmpty()) domeApLeftA.fill(0f)
-+        if (domeApRightA.isNotEmpty()) domeApRightA.fill(0f)
-+        if (domeApLeftB.isNotEmpty()) domeApLeftB.fill(0f)
-+        if (domeApRightB.isNotEmpty()) domeApRightB.fill(0f)
 +        domeIndex = 0
-+        domeApIdxLA = 0
-+        domeApIdxRA = 0
-+        domeApIdxLB = 0
-+        domeApIdxRB = 0
 +        smoothedLeft = 1f
 +        smoothedRight = 1f
 +        smoothingStarted = false
@@ -566,36 +618,19 @@ index 0000000..1334cc4
 +        restSpatializer.prepare(sampleRate)
 +        airSpatializer.prepare(sampleRate)
 +        reverb.prepare(sampleRate)
-+        val goldenAngle = PI * (3.0 - sqrt(5.0))
-+        var maxTap = 1
-+        for (i in 0 until SPHERE_SPEAKERS) {
-+            // Evenly spaced Fibonacci sphere direction (x = L/R, y = front/back, z = up/down).
-+            val z = 1.0 - (2.0 * i + 1.0) / SPHERE_SPEAKERS
-+            val radius = sqrt((1.0 - z * z).coerceAtLeast(0.0))
-+            val theta = goldenAngle * i
-+            val x = radius * cos(theta)
-+            val angle = (x + 1.0) * (PI / 4.0)
-+            val sign = if (i % 2 == 0) 1f else -1f
-+            sphereGainL[i] = (cos(angle) * sign).toFloat()
-+            sphereGainR[i] = (sin(angle) * sign).toFloat()
-+            val baseMs = SPHERE_DELAY_MS[i]
-+            val itdMs = (x * SPHERE_ITD_MS).coerceIn(-0.4, 0.4)
-+            val tapL = (((baseMs + maxOf(0.0, itdMs)) * 0.001) * sampleRate).toInt().coerceAtLeast(1)
-+            val tapR = (((baseMs + maxOf(0.0, -itdMs)) * 0.001) * sampleRate).toInt().coerceAtLeast(1)
-+            sphereTapsL[i] = tapL
-+            sphereTapsR[i] = tapR
-+            if (tapL > maxTap) maxTap = tapL
-+            if (tapR > maxTap) maxTap = tapR
-+        }
-+        val domeSize = maxTap + 2
++        vocalFocusLeft.setPeaking(sampleRate, VOCAL_FOCUS_HZ, VOCAL_FOCUS_Q, VOCAL_FOCUS_DB)
++        vocalFocusRight.copyCoefficientsFrom(vocalFocusLeft)
++        musicDipLeft.setPeaking(sampleRate, VOCAL_FOCUS_HZ, VOCAL_FOCUS_Q, MUSIC_DIP_DB)
++        musicDipRight.copyCoefficientsFrom(musicDipLeft)
++        domeTapLeft = ((DOME_TAP_L_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1)
++        domeTapRight = ((DOME_TAP_R_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1)
++        domeLowTapLeft = ((DOME_LOW_TAP_L_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1)
++        domeLowTapRight = ((DOME_LOW_TAP_R_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1)
++        val domeSize = maxOf(domeTapLeft, domeTapRight, domeLowTapLeft, domeLowTapRight) + 2
 +        if (domeBufLeft.size != domeSize) {
 +            domeBufLeft = FloatArray(domeSize)
 +            domeBufRight = FloatArray(domeSize)
 +        }
-+        domeApLeftA = FloatArray(((DOME_AP_A_L_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1))
-+        domeApRightA = FloatArray(((DOME_AP_A_R_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1))
-+        domeApLeftB = FloatArray(((DOME_AP_B_L_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1))
-+        domeApRightB = FloatArray(((DOME_AP_B_R_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1))
 +        reset()
 +    }
 +
@@ -640,7 +675,7 @@ index 0000000..1334cc4
 +            val wetLeft: Float
 +            val wetRight: Float
 +            if (reverbEnabled) {
-+                val wet = CENTRE_WET * depth
++                val wet = CENTRE_WET * depth * (reverbAmount * 2f)
 +                reverb.process(voiceSpatializer.outLeft * wet, voiceSpatializer.outRight * wet)
 +                wetLeft = reverb.wetLeft
 +                wetRight = reverb.wetRight
@@ -689,7 +724,7 @@ index 0000000..1334cc4
 +            val wetLeft: Float
 +            val wetRight: Float
 +            if (reverbEnabled) {
-+                val wet = roomWetGain(phaseImaginary.toFloat()) * depth
++                val wet = roomWetGain(phaseImaginary.toFloat()) * depth * (reverbAmount * 2f)
 +                reverb.process((dryLeft + bass) * wet, (dryRight + bass) * wet)
 +                wetLeft = reverb.wetLeft
 +                wetRight = reverb.wetRight
@@ -756,6 +791,15 @@ index 0000000..1334cc4
 +            val highsLeft = voiceLeft.highPart(upperLeft)
 +            val highsRight = voiceRight.highPart(upperRight)
 +
++            // Split vocal vs music side when FAST_MID (or DEMUCS fallback) is active.
++            val useFastMid = stemMode == PanSpaceStemMode.FAST_MID || stemMode == PanSpaceStemMode.DEMUCS
++            val vMid = (voiceLeftBand + voiceRightBand) * 0.5f
++            val vSide = (voiceLeftBand - voiceRightBand) * 0.5f
++            val orbVocalL = if (useFastMid) vMid else voiceLeftBand
++            val orbVocalR = if (useFastMid) vMid else voiceRightBand
++            val sideRestL = if (useFastMid) vSide else 0f
++            val sideRestR = if (useFastMid) -vSide else 0f
++
 +            // Outer ring + overhead arc: Vocal orbits clockwise AND rises above the head.
 +            val elevation = ((elevImaginary.toFloat() + 1f) * 0.5f).coerceIn(0f, 1f)
 +            val vocalLateral = phaseReal.toFloat() * (1f - OVERHEAD_ZENITH_NARROW * elevation * depth)
@@ -769,8 +813,10 @@ index 0000000..1334cc4
 +                overheadCounter = OVERHEAD_UPDATE_FRAMES
 +            }
 +            overheadCounter--
-+            val liftedVoiceLeft = overheadDipLeft.process(overheadPeakLeft.process(voiceLeftBand))
-+            val liftedVoiceRight = overheadDipRight.process(overheadPeakRight.process(voiceRightBand))
++            val focusedVocalL = vocalFocusLeft.process(orbVocalL)
++            val focusedVocalR = vocalFocusRight.process(orbVocalR)
++            val liftedVoiceLeft = overheadDipLeft.process(overheadPeakLeft.process(focusedVocalL))
++            val liftedVoiceRight = overheadDipRight.process(overheadPeakRight.process(focusedVocalR))
 +            voiceSpatializer.process(
 +                liftedVoiceLeft,
 +                liftedVoiceRight,
@@ -780,10 +826,12 @@ index 0000000..1334cc4
 +            )
 +            val overheadGain = 1f + OVERHEAD_LIFT * elevation * depth
 +
-+            // Inner ring: Low-mid (anti-clockwise, tightest swing)
++            // Inner ring: Low-mid + extracted stereo sides (anti-clockwise, gently dipped for contrast).
++            val dippedRestL = musicDipLeft.process(lowMidLeft + sideRestL)
++            val dippedRestR = musicDipRight.process(lowMidRight + sideRestR)
 +            restSpatializer.process(
-+                lowMidLeft,
-+                lowMidRight,
++                dippedRestL,
++                dippedRestR,
 +                secondReal.toFloat(),
 +                secondImaginary.toFloat(),
 +                depth * LOW_DEPTH_SCALE,
@@ -806,7 +854,7 @@ index 0000000..1334cc4
 +            val wetLeft: Float
 +            val wetRight: Float
 +            if (reverbEnabled) {
-+                val wet = roomWetGain(phaseImaginary.toFloat()) * depth * SIXTEEN_D_WET_BOOST
++                val wet = roomWetGain(phaseImaginary.toFloat()) * depth * SIXTEEN_D_WET_BOOST * (reverbAmount * 2f)
 +                reverb.process((dryLeft + bass) * wet, (dryRight + bass) * wet)
 +                wetLeft = reverb.wetLeft
 +                wetRight = reverb.wetRight
@@ -822,17 +870,95 @@ index 0000000..1334cc4
 +    }
 +
 +    /**
-+     * All-band diffuse Dome/Sphere mode: only deep bass (<150 Hz) stays anchored at the centre.
-+     * Every one of the 16 virtual Fibonacci-sphere speakers plays the entire >150 Hz mix with
-+     * staggered prime-spaced delays, subtle ITD, alternating polarity, and all-pass diffusion
-+     * so the speakers fuse into one smooth "inside the music" shell with no metallic ringing.
++     * Processes pre-split Demucs stems for 16D mode (writes result into [vocalPcm]).
++     * [vocalPcm] orbits clockwise and arcs overhead; [restPcm] anchors bass (<150 Hz)
++     * at the centre and orbits the remainder anti-clockwise.
++     */
++    fun processStems(vocalPcm: ShortArray, restPcm: ShortArray, frames: Int, sampleRate: Int) {
++        if (frames <= 0 || vocalPcm.size < frames * 2 || restPcm.size < frames * 2) return
++        val depth = amount
++        if (depth <= 0f || sampleRate <= 0) return
++        prepare(sampleRate)
++        reverb.setPreDelayMs(sampleRate, GAP_MS_16D)
++        val spinNow = spinFactor(frames)
++        val stepVocalCw = -2.0 * PI * rateHz * SIXTEEN_D_RATE_RATIO * spinNow / sampleRate
++        val stepMusicCcw = 2.0 * PI * rateHz * MUSIC_RING_RATIO * spinNow / sampleRate
++        val stepOverhead = 2.0 * PI * rateHz * OVERHEAD_RATE_RATIO * spinNow / sampleRate
++        val cosV = cos(stepVocalCw); val sinV = sin(stepVocalCw)
++        val cosM = cos(stepMusicCcw); val sinM = sin(stepMusicCcw)
++        val cosO = cos(stepOverhead); val sinO = sin(stepOverhead)
++        var index = 0
++        repeat(frames) {
++            var next = phaseReal * cosV - phaseImaginary * sinV
++            phaseImaginary = phaseReal * sinV + phaseImaginary * cosV
++            phaseReal = next
++            next = secondReal * cosM - secondImaginary * sinM
++            secondImaginary = secondReal * sinM + secondImaginary * cosM
++            secondReal = next
++            next = elevReal * cosO - elevImaginary * sinO
++            elevImaginary = elevReal * sinO + elevImaginary * cosO
++            elevReal = next
++
++            val vL = vocalPcm[index] / PCM_SCALE
++            val vR = vocalPcm[index + 1] / PCM_SCALE
++            val rL = restPcm[index] / PCM_SCALE
++            val rR = restPcm[index + 1] / PCM_SCALE
++            val bass = (bassLeft.lowPart(rL) + bassRight.lowPart(rR)) * 0.5f
++            val restBodyL = musicDipLeft.process(bassLeft.highPart(rL))
++            val restBodyR = musicDipRight.process(bassRight.highPart(rR))
++
++            val elevation = ((elevImaginary.toFloat() + 1f) * 0.5f).coerceIn(0f, 1f)
++            val vocalLateral = phaseReal.toFloat() * (1f - OVERHEAD_ZENITH_NARROW * elevation * depth)
++            if (overheadCounter <= 0) {
++                overheadPeakLeft.setPeaking(sampleRate, OVERHEAD_PEAK_HZ, OVERHEAD_PEAK_Q, OVERHEAD_PEAK_DB * elevation * depth)
++                overheadDipLeft.setPeaking(sampleRate, OVERHEAD_DIP_HZ, OVERHEAD_DIP_Q, OVERHEAD_DIP_DB * elevation * depth)
++                overheadPeakRight.copyCoefficientsFrom(overheadPeakLeft)
++                overheadDipRight.copyCoefficientsFrom(overheadDipLeft)
++                overheadCounter = OVERHEAD_UPDATE_FRAMES
++            }
++            overheadCounter--
++            val liftedVL = overheadDipLeft.process(overheadPeakLeft.process(vocalFocusLeft.process(vL)))
++            val liftedVR = overheadDipRight.process(overheadPeakRight.process(vocalFocusRight.process(vR)))
++            voiceSpatializer.process(liftedVL, liftedVR, vocalLateral, phaseImaginary.toFloat(), depth * VOCAL_DEPTH_SCALE)
++            restSpatializer.process(restBodyL, restBodyR, secondReal.toFloat(), secondImaginary.toFloat(), depth * LOW_DEPTH_SCALE)
++            val overheadGain = 1f + OVERHEAD_LIFT * elevation * depth
++            val dryLeft = voiceSpatializer.outLeft * overheadGain + restSpatializer.outLeft
++            val dryRight = voiceSpatializer.outRight * overheadGain + restSpatializer.outRight
++            val wetLeft: Float
++            val wetRight: Float
++            if (reverbEnabled) {
++                val wet = roomWetGain(phaseImaginary.toFloat()) * depth * SIXTEEN_D_WET_BOOST * (reverbAmount * 2f)
++                reverb.process((dryLeft + bass) * wet, (dryRight + bass) * wet)
++                wetLeft = reverb.wetLeft
++                wetRight = reverb.wetRight
++            } else {
++                wetLeft = 0f
++                wetRight = 0f
++            }
++            vocalPcm[index] = toPcm16(dryLeft + bass + wetLeft)
++            vocalPcm[index + 1] = toPcm16(dryRight + bass + wetRight)
++            index += 2
++        }
++    }
++
++    /**
++     * 3-layer frequency-separated Dome sphere with an extra-wide Equator.
++     * Bass (<150 Hz) stays mono at the centre; lower hemisphere (150-220 Hz) uses longer
++     * shoulder-bounce Haas taps; Equator (220 Hz-4.2 kHz) is widened aggressively out
++     * past the ears; upper hemisphere (>4.2 kHz) lifts overhead with static elevation EQ.
 +     */
 +    private fun dome(pcm: ShortArray, frames: Int, sampleRate: Int, depth: Float) {
 +        reverb.setPreDelayMs(sampleRate, GAP_MS_16D)
++        overheadPeakLeft.setPeaking(sampleRate, OVERHEAD_PEAK_HZ, OVERHEAD_PEAK_Q, DOME_OVERHEAD_PEAK_DB * depth)
++        overheadDipLeft.setPeaking(sampleRate, OVERHEAD_DIP_HZ, OVERHEAD_DIP_Q, DOME_OVERHEAD_DIP_DB * depth)
++        overheadPeakRight.copyCoefficientsFrom(overheadPeakLeft)
++        overheadDipRight.copyCoefficientsFrom(overheadDipLeft)
 +        val bufSize = domeBufLeft.size
-+        val norm = 1f / sqrt(SPHERE_SPEAKERS.toFloat())
-+        val dryKeep = 1f - DOME_SPHERE_BLEND * depth
-+        val wetSphere = DOME_SPHERE_MIX * depth
++        val lowSideGain = 1f + DOME_SIDE_WIDEN * depth
++        val eqSideGain = 1f + DOME_EQUATOR_SIDE_WIDEN * depth
++        val eqMidScale = 1f - (1f - DOME_EQUATOR_MID_SCALE) * depth
++        val ringMix = DOME_RING_MIX * depth
++        val overheadGain = 1f + DOME_OVERHEAD_LIFT * depth
 +
 +        var index = 0
 +        repeat(frames) {
@@ -842,49 +968,47 @@ index 0000000..1334cc4
 +            val bodyLeft = bassLeft.highPart(left)
 +            val bodyRight = bassRight.highPart(right)
 +
-+            // Feed the full >150 Hz mix into the shared sphere delay line.
-+            domeBufLeft[domeIndex] = bodyLeft
-+            domeBufRight[domeIndex] = bodyRight
++            // Split into lower (<220 Hz), extra-wide equator (220-4.2 kHz), upper (>4.2 kHz).
++            val lowerLeft = lowLeft.lowPart(bodyLeft)
++            val lowerRight = lowRight.lowPart(bodyRight)
++            val upperBodyLeft = lowLeft.highPart(bodyLeft)
++            val upperBodyRight = lowRight.highPart(bodyRight)
++            val earLeft = voiceLeft.lowPart(upperBodyLeft)
++            val earRight = voiceRight.lowPart(upperBodyRight)
++            val canopyLeft = voiceLeft.highPart(upperBodyLeft)
++            val canopyRight = voiceRight.highPart(upperBodyRight)
 +
-+            var sumL = 0f
-+            var sumR = 0f
-+            for (k in 0 until SPHERE_SPEAKERS) {
-+                val sL = domeBufLeft[(domeIndex - sphereTapsL[k] + bufSize) % bufSize]
-+                val sR = domeBufRight[(domeIndex - sphereTapsR[k] + bufSize) % bufSize]
-+                val feed = (sL + sR) * 0.5f
-+                sumL += feed * sphereGainL[k]
-+                sumR += feed * sphereGainR[k]
-+            }
++            // Extra-wide equator + lower hemisphere shoulder bounce.
++            val earMid = (earLeft + earRight) * 0.5f * eqMidScale
++            val earSide = (earLeft - earRight) * 0.5f * eqSideGain
++            val wideLeft = earMid + earSide
++            val wideRight = earMid - earSide
++            val lowerMid = (lowerLeft + lowerRight) * 0.5f
++            val lowerSide = (lowerLeft - lowerRight) * 0.5f * lowSideGain
++            val tapReadL = (domeIndex - domeTapLeft + bufSize) % bufSize
++            val tapReadR = (domeIndex - domeTapRight + bufSize) % bufSize
++            val lowReadL = (domeIndex - domeLowTapLeft + bufSize) % bufSize
++            val lowReadR = (domeIndex - domeLowTapRight + bufSize) % bufSize
++            val ringLeft = domeBufRight[tapReadL] * ringMix + domeBufRight[lowReadL] * DOME_LOWER_MIX * depth
++            val ringRight = domeBufLeft[tapReadR] * ringMix + domeBufLeft[lowReadR] * DOME_LOWER_MIX * depth
++            domeBufLeft[domeIndex] = wideLeft + lowerMid + lowerSide
++            domeBufRight[domeIndex] = wideRight + lowerMid - lowerSide
 +            domeIndex = (domeIndex + 1) % bufSize
-+            sumL *= norm
-+            sumR *= norm
++            val domeEarLeft = wideLeft + lowerMid + lowerSide + ringLeft
++            val domeEarRight = wideRight + lowerMid - lowerSide + ringRight
 +
-+            // Two cascaded short all-pass stages per ear fuse the 16 taps smoothly.
-+            val dLA = domeApLeftA[domeApIdxLA]
-+            val oLA = dLA - sumL
-+            domeApLeftA[domeApIdxLA] = sumL + dLA * DOME_AP_GAIN
-+            domeApIdxLA = (domeApIdxLA + 1) % domeApLeftA.size
-+            val dLB = domeApLeftB[domeApIdxLB]
-+            val diffL = dLB - oLA
-+            domeApLeftB[domeApIdxLB] = oLA + dLB * DOME_AP_GAIN
-+            domeApIdxLB = (domeApIdxLB + 1) % domeApLeftB.size
-+
-+            val dRA = domeApRightA[domeApIdxRA]
-+            val oRA = dRA - sumR
-+            domeApRightA[domeApIdxRA] = sumR + dRA * DOME_AP_GAIN
-+            domeApIdxRA = (domeApIdxRA + 1) % domeApRightA.size
-+            val dRB = domeApRightB[domeApIdxRB]
-+            val diffR = dRB - oRA
-+            domeApRightB[domeApIdxRB] = oRA + dRB * DOME_AP_GAIN
-+            domeApIdxRB = (domeApIdxRB + 1) % domeApRightB.size
-+
-+            val dryLeft = bodyLeft * dryKeep + diffL * wetSphere
-+            val dryRight = bodyRight * dryKeep + diffR * wetSphere
++            // Upper hemisphere: lift highs overhead.
++            val upLeft = overheadDipLeft.process(overheadPeakLeft.process(canopyLeft)) * overheadGain
++            val upRight = overheadDipRight.process(overheadPeakRight.process(canopyRight)) * overheadGain
++            val canopyMid = (upLeft + upRight) * 0.5f
++            val canopySide = (upLeft - upRight) * 0.5f * lowSideGain
++            val dryLeft = domeEarLeft + canopyMid + canopySide
++            val dryRight = domeEarRight + canopyMid - canopySide
 +
 +            val wetLeft: Float
 +            val wetRight: Float
 +            if (reverbEnabled) {
-+                val wet = ROOM_WET_BACK * depth * DOME_WET_BOOST
++                val wet = ROOM_WET_BACK * depth * DOME_WET_BOOST * (reverbAmount * 2f)
 +                reverb.process((dryLeft + bass) * wet, (dryRight + bass) * wet)
 +                wetLeft = reverb.wetLeft
 +                wetRight = reverb.wetRight
@@ -1416,39 +1540,43 @@ index 0000000..1334cc4
 +        const val MIN_RATE_HZ = 0.02f
 +        const val MAX_RATE_HZ = 2f
 +        private const val PCM_SCALE = 32768f
-+        /** 16D ring speeds: outer vocal CW, inner/middle low-mid & highs CCW. */
-+        private const val SIXTEEN_D_RATE_RATIO = 1.2f
-+        private const val MUSIC_RING_RATIO = 0.75f
-+        /** Speed of the overhead elevation arc for the 16D highs band. */
++        /** 16D ring speeds: faster CW vocal orb, slower CCW music ring for clear separation. */
++        private const val SIXTEEN_D_RATE_RATIO = 1.35f
++        private const val MUSIC_RING_RATIO = 0.50f
++        /** Speed of the overhead elevation arc for the 16D vocal orb. */
 +        private const val OVERHEAD_RATE_RATIO = 0.55f
-+        /** Ring widths (16D): vocal outer (100%), highs overhead (75%), low-mid inner (45%). */
++        /** Ring widths (16D): vocal outer (100%), highs middle (75%), low-mid inner (45%). */
 +        private const val VOCAL_DEPTH_SCALE = 1.0f
 +        private const val HIGH_DEPTH_SCALE = 0.75f
 +        private const val LOW_DEPTH_SCALE = 0.45f
-+        /** Overhead elevation cues (Blauert 8 kHz boost, 3 kHz ear-level dip, zenith narrowing). */
++        /** Tonal separation between 16D vocal orb (+2 dB) and music orb (-1.5 dB). */
++        private const val VOCAL_FOCUS_HZ = 3_000f
++        private const val VOCAL_FOCUS_Q = 1.1f
++        private const val VOCAL_FOCUS_DB = 2.0f
++        private const val MUSIC_DIP_DB = -1.5f
++        /** Overhead elevation cues (Blauert 8 kHz boost, 3 kHz dip, strong zenith narrowing). */
 +        private const val OVERHEAD_PEAK_HZ = 8_000f
 +        private const val OVERHEAD_PEAK_Q = 1.8f
-+        private const val OVERHEAD_PEAK_DB = 6.5f
++        private const val OVERHEAD_PEAK_DB = 8.0f
 +        private const val OVERHEAD_DIP_HZ = 3_000f
 +        private const val OVERHEAD_DIP_Q = 1.2f
 +        private const val OVERHEAD_DIP_DB = -3.5f
-+        private const val OVERHEAD_ZENITH_NARROW = 0.65f
-+        private const val OVERHEAD_LIFT = 0.12f
++        private const val OVERHEAD_ZENITH_NARROW = 0.80f
++        private const val OVERHEAD_LIFT = 0.16f
 +        private const val OVERHEAD_UPDATE_FRAMES = 32
-+        /** All-band 16-speaker Fibonacci sphere Dome mode. */
-+        private const val SPHERE_SPEAKERS = 16
-+        private const val SPHERE_ITD_MS = 0.32
-+        private val SPHERE_DELAY_MS = doubleArrayOf(
-+            2.3, 3.7, 5.3, 6.7, 8.3, 9.7, 11.3, 12.7,
-+            14.3, 15.7, 17.3, 18.7, 20.3, 21.7, 22.9, 24.1,
-+        )
-+        private const val DOME_AP_A_L_MS = 3.7
-+        private const val DOME_AP_A_R_MS = 4.3
-+        private const val DOME_AP_B_L_MS = 1.9
-+        private const val DOME_AP_B_R_MS = 2.3
-+        private const val DOME_AP_GAIN = 0.5f
-+        private const val DOME_SPHERE_BLEND = 0.65f
-+        private const val DOME_SPHERE_MIX = 0.85f
++        /** 3-layer static Dome sphere with extra-wide Equator. */
++        private const val DOME_TAP_L_MS = 11.3
++        private const val DOME_TAP_R_MS = 16.7
++        private const val DOME_LOW_TAP_L_MS = 15.2
++        private const val DOME_LOW_TAP_R_MS = 19.1
++        private const val DOME_RING_MIX = 0.62f
++        private const val DOME_LOWER_MIX = 0.36f
++        private const val DOME_SIDE_WIDEN = 0.55f
++        private const val DOME_EQUATOR_SIDE_WIDEN = 0.95f
++        private const val DOME_EQUATOR_MID_SCALE = 0.88f
++        private const val DOME_OVERHEAD_PEAK_DB = 5.5f
++        private const val DOME_OVERHEAD_DIP_DB = -2.5f
++        private const val DOME_OVERHEAD_LIFT = 0.14f
 +        private const val DOME_WET_BOOST = 1.85f
 +        /** Pre-delay gap between the listener and the room halo (externalization). */
 +        private const val GAP_MS_8D = 12f
@@ -1475,24 +1603,27 @@ diff --git a/app/src/main/kotlin/com/convx/music/ui/screens/equalizer/axion/Axio
 index 5d2e2ba..4068378 100644
 --- a/app/src/main/kotlin/com/convx/music/ui/screens/equalizer/axion/AxionEqScreen.kt
 +++ b/app/src/main/kotlin/com/convx/music/ui/screens/equalizer/axion/AxionEqScreen.kt
-@@ -44,8 +44,16 @@ import kotlin.math.abs
+@@ -44,8 +44,19 @@ import kotlin.math.abs
  import racra.compose.smooth_corner_rect_library.AbsoluteSmoothCornerShape
  import com.convx.music.ui.component.ScreenPage
  import com.convx.music.constants.BitPerfectKey
 +import com.convx.music.constants.PanSpaceAmountKey
 +import com.convx.music.constants.PanSpaceModeKey
 +import com.convx.music.constants.PanSpaceRateKey
++import com.convx.music.constants.PanSpaceReverbAmountKey
 +import com.convx.music.constants.PanSpaceReverbKey
++import com.convx.music.constants.PanSpaceStemModeKey
  import com.convx.music.constants.SpatialAudioKey
 +import com.convx.music.playback.audio.PanSpaceEngine
 +import com.convx.music.playback.audio.PanSpaceMode
++import com.convx.music.playback.audio.PanSpaceStemMode
 +import com.convx.music.utils.rememberEnumPreference
  import com.convx.music.utils.rememberPreference
 +import kotlin.math.roundToInt
  import com.convx.music.eq.data.ParametricEQBand
  import androidx.compose.foundation.text.KeyboardOptions
  import androidx.compose.ui.text.input.KeyboardType
-@@ -69,6 +76,10 @@ fun AxionEqScreen(
+@@ -69,6 +76,12 @@ fun AxionEqScreen(
      val preamp by viewModel.preamp.collectAsStateWithLifecycle()
      val (spatialAudio, onSpatialAudioChange) = rememberPreference(SpatialAudioKey, false)
      val (bitPerfect) = rememberPreference(BitPerfectKey, false)
@@ -1500,10 +1631,12 @@ index 5d2e2ba..4068378 100644
 +    val (panSpaceAmount, onPanSpaceAmountChange) = rememberPreference(PanSpaceAmountKey, 0.5f)
 +    val (panSpaceRate, onPanSpaceRateChange) = rememberPreference(PanSpaceRateKey, PanSpaceEngine.DEFAULT_RATE_HZ)
 +    val (panSpaceReverb, onPanSpaceReverbChange) = rememberPreference(PanSpaceReverbKey, false)
++    val (panSpaceReverbAmount, onPanSpaceReverbAmountChange) = rememberPreference(PanSpaceReverbAmountKey, 0.5f)
++    val (panSpaceStemMode, onPanSpaceStemModeChange) = rememberEnumPreference(PanSpaceStemModeKey, PanSpaceStemMode.OFF)
      val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
      val importSucceeded by viewModel.importSucceeded.collectAsStateWithLifecycle()
      val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-@@ -128,6 +138,22 @@ fun AxionEqScreen(
+@@ -128,6 +138,33 @@ fun AxionEqScreen(
                  )
              )
  
@@ -1512,6 +1645,15 @@ index 5d2e2ba..4068378 100644
 +                onCheckedChange = onPanSpaceReverbChange,
 +                enabled = !bitPerfect,
 +            )
++            if (panSpaceReverb && !bitPerfect) {
++                PanSpaceSlider(
++                    label = stringResource(R.string.pan_space_reverb_amount),
++                    valueLabel = "${(panSpaceReverbAmount * 100).roundToInt()}%",
++                    value = panSpaceReverbAmount,
++                    valueRange = 0f..1f,
++                    onValueChange = onPanSpaceReverbAmountChange,
++                )
++            }
 +
 +            PanSpaceControls(
 +                mode = panSpaceMode,
@@ -1520,13 +1662,15 @@ index 5d2e2ba..4068378 100644
 +                onAmountChange = onPanSpaceAmountChange,
 +                rate = panSpaceRate,
 +                onRateChange = onPanSpaceRateChange,
++                stemMode = panSpaceStemMode,
++                onStemModeChange = onPanSpaceStemModeChange,
 +                bitPerfect = bitPerfect,
 +            )
 +
              SingleChoiceSegmentedButtonRow(
                  modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
              ) {
-@@ -206,6 +226,153 @@ fun AxionEqScreen(
+@@ -206,6 +226,180 @@ fun AxionEqScreen(
      }
  }
  
@@ -1573,6 +1717,8 @@ index 5d2e2ba..4068378 100644
 +    onAmountChange: (Float) -> Unit,
 +    rate: Float,
 +    onRateChange: (Float) -> Unit,
++    stemMode: PanSpaceStemMode,
++    onStemModeChange: (PanSpaceStemMode) -> Unit,
 +    bitPerfect: Boolean,
 +) {
 +    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1628,8 +1774,33 @@ index 5d2e2ba..4068378 100644
 +                valueRange = PanSpaceEngine.MIN_RATE_HZ..PanSpaceEngine.MAX_RATE_HZ,
 +                onValueChange = onRateChange,
 +            )
++            if (mode == PanSpaceMode.SIXTEEN_D) {
++                Text(
++                    text = stringResource(R.string.pan_space_stem_mode),
++                    style = AppTheme.typography.bodyMedium,
++                    color = AppTheme.colorScheme.onSurfaceVariant,
++                    modifier = Modifier.padding(horizontal = 8.dp),
++                )
++                SingleChoiceSegmentedButtonRow(
++                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
++                ) {
++                    PanSpaceStemMode.entries.forEach { value ->
++                        SegmentedButton(
++                            selected = stemMode == value,
++                            onClick = { onStemModeChange(value) },
++                            label = { Text(stringResource(value.labelRes())) },
++                        )
++                    }
++                }
++            }
 +        }
 +    }
++}
++
++private fun PanSpaceStemMode.labelRes(): Int = when (this) {
++    PanSpaceStemMode.OFF -> R.string.pan_space_stem_off
++    PanSpaceStemMode.FAST_MID -> R.string.pan_space_stem_fast
++    PanSpaceStemMode.DEMUCS -> R.string.pan_space_stem_demucs
 +}
 +
 +private fun PanSpaceMode.labelRes(): Int = when (this) {
@@ -1684,7 +1855,7 @@ diff --git a/app/src/main/res/values/convx_strings.xml b/app/src/main/res/values
 index a45a24f..795921c 100644
 --- a/app/src/main/res/values/convx_strings.xml
 +++ b/app/src/main/res/values/convx_strings.xml
-@@ -469,6 +469,24 @@
+@@ -469,6 +469,29 @@
      <string name="audio_bit_perfect_description_sw">Turns off EQ and silence-skip so nothing touches the samples. True hardware bit-perfect passthrough needs Android 14+, a USB DAC, and OEM support — not available on this device right now</string>
      <string name="audio_bit_perfect_disabled_by_crossfade">Disabled because Crossfade is active</string>
  
@@ -1699,12 +1870,17 @@ index a45a24f..795921c 100644
 +    <string name="pan_space_centre_description">Locks vocal/mid in the centre and orbits the sides 360° counter-clockwise around your head</string>
 +    <string name="pan_space_eight_d_description">Keeps bass centred and orbits the mix counter-clockwise with an extra gap, open front pass, and back tailing halo</string>
 +    <string name="pan_space_sixteen_d_description">Keeps bass centred, orbits vocals clockwise and overhead above your head, while low-mids and highs orbit anti-clockwise together</string>
-+    <string name="pan_space_dome_description">Anchors bass in the centre and places you inside a diffuse 16-speaker sphere playing the rest of the music from every direction</string>
++    <string name="pan_space_dome_description">Anchors bass in the centre and wraps everything else in a 3-layer sphere with an extra-wide equator</string>
 +    <string name="pan_space_amount">Amount</string>
 +    <string name="pan_space_speed">Turn speed</string>
 +    <string name="pan_space_seconds_per_turn">%1$s s per turn</string>
 +    <string name="pan_space_reverb">Reverb</string>
 +    <string name="pan_space_reverb_description">Adds a spacious stereo room tail around the orbiting sound</string>
++    <string name="pan_space_reverb_amount">Reverb level</string>
++    <string name="pan_space_stem_mode">16D vocal split</string>
++    <string name="pan_space_stem_off">Bands</string>
++    <string name="pan_space_stem_fast">Fast Mid</string>
++    <string name="pan_space_stem_demucs">Demucs</string>
 +
      <!-- Spatial audio -->
      <string name="spatial_audio">Spatial audio</string>
