@@ -72,3 +72,5 @@ jobs:
           name: convx-pan-space-only-apk
           path: src/app/build/outputs/apk/universalGms/debug/*.apk
           if-no-files-found: error
+
+# rebuilt for the 2026-12-30 pan-space patch
