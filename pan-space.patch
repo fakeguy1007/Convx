@@ -1,5 +1,5 @@
 diff --git a/app/src/main/kotlin/com/convx/music/constants/PreferenceKeys.kt b/app/src/main/kotlin/com/convx/music/constants/PreferenceKeys.kt
-index cac9978..2cc9c4d 100644
+index cac9978..c701ac0 100644
 --- a/app/src/main/kotlin/com/convx/music/constants/PreferenceKeys.kt
 +++ b/app/src/main/kotlin/com/convx/music/constants/PreferenceKeys.kt
 @@ -202,6 +202,19 @@ val SpatialAudioKey = booleanPreferencesKey("spatialAudio")
@@ -23,7 +23,7 @@ index cac9978..2cc9c4d 100644
  val EnableSaavnStreamingKey = booleanPreferencesKey("enableSaavnStreaming")
  val SaavnAudioQualityKey    = stringPreferencesKey("saavnAudioQuality")
 diff --git a/app/src/main/kotlin/com/convx/music/playback/MusicService.kt b/app/src/main/kotlin/com/convx/music/playback/MusicService.kt
-index dc35b91..e4f22b3 100644
+index dc35b91..8e4348c 100644
 --- a/app/src/main/kotlin/com/convx/music/playback/MusicService.kt
 +++ b/app/src/main/kotlin/com/convx/music/playback/MusicService.kt
 @@ -166,6 +166,12 @@ import com.convx.music.constants.PreventDuplicateTracksInQueueKey
@@ -39,7 +39,7 @@ index dc35b91..e4f22b3 100644
  import com.convx.music.constants.SpatialAudioKey
  import com.convx.music.constants.VocalSuppressionKey
  import com.convx.music.constants.SkipSilenceKey
-@@ -217,6 +220,10 @@ import com.convx.music.playback.audio.DjMixPlan
+@@ -217,6 +223,10 @@ import com.convx.music.playback.audio.DjMixPlan
  import com.convx.music.playback.audio.DjMixTier
  import com.convx.music.playback.audio.LosslessStallWatchdogAudioProcessor
  import com.convx.music.playback.audio.SilenceDetectorAudioProcessor
@@ -50,7 +50,7 @@ index dc35b91..e4f22b3 100644
  import com.convx.music.playback.audio.SpatialAudioProcessor
  import com.convx.music.playback.audio.VocalSuppressionAudioProcessor
  import com.convx.music.playback.queues.EmptyQueue
-@@ -413,6 +419,12 @@ class MusicService :
+@@ -413,6 +423,12 @@ class MusicService :
      private var cachedBitPerfect = false
      private var cachedOffloadEnabled = false
      private var cachedSpatialAudio = false
@@ -63,7 +63,7 @@ index dc35b91..e4f22b3 100644
      private var cachedVocalSuppression = 0f
  
      private var crossfade: CrossfadeController? = null
-@@ -527,6 +536,7 @@ class MusicService :
+@@ -527,6 +543,7 @@ class MusicService :
      private val playerEqualizers = HashMap<Player, CustomEqualizerAudioProcessor>()
      private val playerStallWatchdogs = HashMap<Player, LosslessStallWatchdogAudioProcessor>()
      private val playerSpatialProcessors = HashMap<Player, SpatialAudioProcessor>()
@@ -71,7 +71,7 @@ index dc35b91..e4f22b3 100644
      private val playerVocalSuppressionProcessors = HashMap<Player, VocalSuppressionAudioProcessor>()
  
      private val instantSilenceSkipEnabled = MutableStateFlow(false)
-@@ -934,6 +944,7 @@ class MusicService :
+@@ -934,6 +951,7 @@ class MusicService :
                  // Perfect for the same reason the EQ does — the toggle's own value is
                  // left alone and restores when Bit Perfect goes back off.
                  audioEffects.applySpatialAudio()
@@ -79,7 +79,7 @@ index dc35b91..e4f22b3 100644
                  audioEffects.applyVocalSuppression()
  
                  if (bitPerfect) {
-@@ -954,6 +965,54 @@ class MusicService :
+@@ -954,6 +972,54 @@ class MusicService :
                  audioEffects.applySpatialAudio()
              }
  
@@ -134,11 +134,11 @@ index dc35b91..e4f22b3 100644
          dataStore.data
              .map { it[VocalSuppressionKey] ?: 0f }
              .distinctUntilChanged()
-@@ -1426,17 +1461,24 @@ class MusicService :
+@@ -1426,17 +1492,24 @@ class MusicService :
          val djDelay = DelayAudioProcessor()
          val djAmbience = DjAmbienceAudioProcessor()
          val spatialProcessor = SpatialAudioProcessor()
-+        val panSpaceProcessor = PanSpaceAudioProcessor()
++        val panSpaceProcessor = PanSpaceAudioProcessor(applicationContext)
          val vocalSuppressionProcessor = VocalSuppressionAudioProcessor()
          // Use cached preferences; reading DataStore here could stall player creation during crossfade.
          silenceProcessor.instantModeEnabled = cachedSkipSilence && cachedSkipSilenceInstant && !roomPlaybackBridge.jamActive.value
@@ -160,15 +160,44 @@ index dc35b91..e4f22b3 100644
                      djFilter, djTail, djDelay, djAmbience, analysisOnly,
                  )
              )
-@@ -1470,6 +1509,7 @@ class MusicService :
+@@ -1470,7 +1543,36 @@ class MusicService :
              playerEqualizers[player] = eqProcessor
              playerStallWatchdogs[player] = stallWatchdog
              playerSpatialProcessors[player] = spatialProcessor
 +            playerPanSpaceProcessors[player] = panSpaceProcessor
              playerVocalSuppressionProcessors[player] = vocalSuppressionProcessor
++            player.addListener(object : Player.Listener {
++                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
++                    val id = mediaItem?.mediaId
++                    if (id == null) {
++                        panSpaceProcessor.setTrack(null, null, 0)
++                    } else {
++                        val uri = if (id.startsWith("content://") || id.startsWith("file://")) {
++                            Uri.parse(id)
++                        } else {
++                            "https://music.youtube.com/watch?v=$id".toUri()
++                        }
++                        val durationMs = mediaItem.mediaMetadata.durationMs ?: 0L
++                        panSpaceProcessor.setTrack(
++                            id,
++                            uri,
++                            (durationMs / 1_000L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
++                        )
++                    }
++                }
++
++                override fun onPositionDiscontinuity(
++                    oldPosition: Player.PositionInfo,
++                    newPosition: Player.PositionInfo,
++                    reason: Int,
++                ) {
++                    panSpaceProcessor.onPlaybackPosition(newPosition.positionMs)
++                }
++            })
          }
          djEngine.registerPlayer(player, bpmAnalyzer, djFilter, djTail, djDelay, djAmbience)
-@@ -1488,6 +1528,7 @@ class MusicService :
+ 
+@@ -1488,6 +1590,7 @@ class MusicService :
          playerSilenceProcessors.remove(target)
          playerStallWatchdogs.remove(target)
          playerSpatialProcessors.remove(target)
@@ -176,7 +205,7 @@ index dc35b91..e4f22b3 100644
          playerVocalSuppressionProcessors.remove(target)
          target.release()
      }
-@@ -2499,6 +2540,19 @@ class MusicService :
+@@ -2499,6 +2602,19 @@ class MusicService :
              playerSpatialProcessors.values.forEach { it.enabled = on }
          }
  
@@ -196,7 +225,7 @@ index dc35b91..e4f22b3 100644
          fun applyVocalSuppression() {
              val amount = if (cachedBitPerfect) 0f else cachedVocalSuppression
              playerVocalSuppressionProcessors.values.forEach { it.amount = amount }
-@@ -3812,6 +3863,7 @@ class MusicService :
+@@ -3812,6 +3928,7 @@ class MusicService :
              stallWatchdog: LosslessStallWatchdogAudioProcessor,
              bpmAnalyzer: TrackAnalyzerAudioProcessor,
              spatialProcessor: SpatialAudioProcessor,
@@ -204,7 +233,7 @@ index dc35b91..e4f22b3 100644
              vocalSuppressionProcessor: VocalSuppressionAudioProcessor,
              djFilter: DjFilterAudioProcessor,
              djTail: DjTailAudioProcessor,
-@@ -3840,6 +3892,7 @@ class MusicService :
+@@ -3840,6 +3957,7 @@ class MusicService :
                                  // untouched mix, before the DJ chain so a transition's own
                                  // low end isn't fed back in by the widener's crossfeed.
                                  spatialProcessor,
@@ -214,10 +243,10 @@ index dc35b91..e4f22b3 100644
                                  djTail,
 diff --git a/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceAudioProcessor.kt b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceAudioProcessor.kt
 new file mode 100644
-index 0000000..cc23330
+index 0000000..76edf18
 --- /dev/null
 +++ b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceAudioProcessor.kt
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,250 @@
 +/**
 + * Convx Project (C) 2026
 + * Licensed under GPL-3.0 | See git history for contributors
@@ -225,6 +254,8 @@ index 0000000..cc23330
 +
 +package com.convx.music.playback.audio
 +
++import android.content.Context
++import android.net.Uri
 +import androidx.media3.common.C
 +import androidx.media3.common.audio.AudioProcessor
 +import androidx.media3.common.audio.BaseAudioProcessor
@@ -238,9 +269,15 @@ index 0000000..cc23330
 + *
 + * Like the widen and EQ processors it rewrites samples, so the service forces it off while
 + * Bit Perfect is on. Formats other than 16-bit stereo bypass it without failing playback.
++ *
++ * For 16D stem modes the processor asks [PanSpaceStemLoader] for the saved stems of the
++ * current song and reads them at the playing position. The decode, split and resample run
++ * on a worker thread; until the stems are ready, or if they fail, the band split runs.
 + */
 +@UnstableApi
-+class PanSpaceAudioProcessor : BaseAudioProcessor() {
++class PanSpaceAudioProcessor(
++    context: Context? = null,
++) : BaseAudioProcessor() {
 +
 +    @Volatile
 +    var mode: PanSpaceMode = PanSpaceMode.OFF
@@ -261,8 +298,62 @@ index 0000000..cc23330
 +    var stemMode: PanSpaceStemMode = PanSpaceStemMode.OFF
 +
 +    private val engine = PanSpaceEngine()
++    private val stemLoader = context?.let { PanSpaceStemLoader(it) }
 +    private var samples = ShortArray(0)
++    private var stemVocalBlock = ShortArray(0)
++    private var stemRestBlock = ShortArray(0)
 +    private var borrowedOutput = AudioProcessor.EMPTY_BUFFER
++
++    @Volatile
++    private var trackSongId: String? = null
++
++    @Volatile
++    private var trackUri: Uri? = null
++
++    @Volatile
++    private var trackDurationSeconds = 0
++
++    @Volatile
++    private var trackGeneration = 0L
++
++    @Volatile
++    private var anchorPositionMs = 0L
++
++    @Volatile
++    private var anchorVersion = 0L
++
++    @Volatile
++    private var stemTrack: PanSpaceStemTrack? = null
++
++    @Volatile
++    private var requestedKey: String? = null
++
++    private var seenTrackGeneration = 0L
++    private var seenAnchorVersion = 0L
++    private var streamStarted = false
++    private var streamBaseFrame = 0L
++    private var streamFramesProcessed = 0L
++
++    /** Sets the song whose stems the 16D mode should use. Called on the player thread. */
++    fun setTrack(songId: String?, uri: Uri?, durationSeconds: Int) {
++        if (songId != trackSongId) {
++            trackSongId = songId
++            stemTrack = null
++            requestedKey = null
++            stemLoader?.cancel()
++        }
++        trackUri = uri
++        trackDurationSeconds = durationSeconds
++        anchorPositionMs = 0L
++        anchorVersion++
++        trackGeneration++
++    }
++
++    /** Keeps the stem read position aligned with a seek or a track start. */
++    fun onPlaybackPosition(positionMs: Long) {
++        anchorPositionMs = positionMs.coerceAtLeast(0L)
++        anchorVersion++
++    }
 +
 +    override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
 +        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT ||
@@ -275,12 +366,27 @@ index 0000000..cc23330
 +
 +    override fun onFlush() {
 +        engine.reset()
++        streamStarted = false
++        streamFramesProcessed = 0L
 +        borrowedOutput = AudioProcessor.EMPTY_BUFFER
 +    }
 +
 +    override fun onReset() {
 +        engine.reset()
++        stemLoader?.cancel()
++        stemTrack = null
++        requestedKey = null
++        trackSongId = null
++        trackUri = null
++        anchorPositionMs = 0L
++        anchorVersion++
++        seenTrackGeneration = trackGeneration
++        seenAnchorVersion = anchorVersion
++        streamStarted = false
++        streamFramesProcessed = 0L
 +        samples = ShortArray(0)
++        stemVocalBlock = ShortArray(0)
++        stemRestBlock = ShortArray(0)
 +        borrowedOutput = AudioProcessor.EMPTY_BUFFER
 +    }
 +
@@ -295,14 +401,35 @@ index 0000000..cc23330
 +        engine.reverbEnabled = reverbEnabled
 +        engine.reverbAmount = reverbAmount
 +        engine.stemMode = stemMode
++        val sampleRate = inputAudioFormat.sampleRate
 +        if (!engine.isAudible() || inputAudioFormat.encoding != C.ENCODING_PCM_16BIT ||
-+            inputAudioFormat.channelCount != 2 || inputAudioFormat.sampleRate <= 0
++            inputAudioFormat.channelCount != 2 || sampleRate <= 0
 +        ) {
 +            engine.reset()
 +            borrowedOutput = inputBuffer.slice().order(ByteOrder.nativeOrder())
 +            inputBuffer.position(inputBuffer.limit())
 +            return
 +        }
++
++        val generation = trackGeneration
++        if (generation != seenTrackGeneration) {
++            seenTrackGeneration = generation
++            engine.reset()
++            streamStarted = false
++            streamFramesProcessed = 0L
++        }
++        val anchor = anchorVersion
++        if (anchor != seenAnchorVersion) {
++            seenAnchorVersion = anchor
++            streamStarted = false
++            streamFramesProcessed = 0L
++        }
++        if (!streamStarted) {
++            streamBaseFrame = anchorPositionMs * sampleRate / 1_000L
++            streamFramesProcessed = 0L
++            streamStarted = true
++        }
++        requestStemsIfNeeded(sampleRate)
 +
 +        val outputBuffer = replaceOutputBuffer(byteCount).order(ByteOrder.nativeOrder())
 +        val frameCount = byteCount / BYTES_PER_FRAME
@@ -311,11 +438,49 @@ index 0000000..cc23330
 +        inputBuffer.order(ByteOrder.nativeOrder())
 +        repeat(sampleCount) { samples[it] = inputBuffer.short }
 +
-+        engine.process(samples, frameCount, inputAudioFormat.sampleRate)
-+
-+        repeat(sampleCount) { outputBuffer.putShort(samples[it]) }
++        val absoluteFrame = streamBaseFrame + streamFramesProcessed
++        val useStems = processWithStems(absoluteFrame, frameCount, sampleRate, sampleCount)
++        if (!useStems) {
++            engine.process(samples, frameCount, sampleRate)
++        }
++        val outputSamples = if (useStems) stemVocalBlock else samples
++        repeat(sampleCount) { outputBuffer.putShort(outputSamples[it]) }
++        streamFramesProcessed += frameCount
 +        outputBuffer.put(inputBuffer)
 +        outputBuffer.flip()
++    }
++
++    /** Runs the 16D stem path when the saved stems cover this block; false falls back. */
++    private fun processWithStems(
++        absoluteFrame: Long,
++        frameCount: Int,
++        sampleRate: Int,
++        sampleCount: Int,
++    ): Boolean {
++        if (mode != PanSpaceMode.SIXTEEN_D || stemMode == PanSpaceStemMode.OFF) return false
++        val track = stemTrack ?: return false
++        if (track.songId != trackSongId || track.sampleRate != sampleRate) return false
++        if (absoluteFrame < 0L || absoluteFrame + frameCount > track.frames) return false
++        val sourceOffset = (absoluteFrame * CHANNELS).toInt()
++        if (stemVocalBlock.size < sampleCount) stemVocalBlock = ShortArray(sampleCount)
++        if (stemRestBlock.size < sampleCount) stemRestBlock = ShortArray(sampleCount)
++        System.arraycopy(track.vocals, sourceOffset, stemVocalBlock, 0, sampleCount)
++        System.arraycopy(track.rest, sourceOffset, stemRestBlock, 0, sampleCount)
++        engine.processStems(stemVocalBlock, stemRestBlock, frameCount, sampleRate)
++        return true
++    }
++
++    private fun requestStemsIfNeeded(sampleRate: Int) {
++        val loader = stemLoader ?: return
++        if (mode != PanSpaceMode.SIXTEEN_D || stemMode == PanSpaceStemMode.OFF) return
++        val songId = trackSongId ?: return
++        val uri = trackUri ?: return
++        val key = "$songId|$stemMode|$sampleRate"
++        if (key == requestedKey) return
++        requestedKey = key
++        loader.request(songId, uri, trackDurationSeconds, stemMode, sampleRate) { loaded ->
++            if (requestedKey == key) stemTrack = loaded
++        }
 +    }
 +
 +    override fun getOutput(): ByteBuffer {
@@ -334,10 +499,10 @@ index 0000000..cc23330
 +}
 diff --git a/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceEngine.kt b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceEngine.kt
 new file mode 100644
-index 0000000..1334cc4
+index 0000000..c3a6ac3
 --- /dev/null
 +++ b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceEngine.kt
-@@ -0,0 +1,1266 @@
+@@ -0,0 +1,1277 @@
 +/**
 + * Convx Project (C) 2026
 + * Licensed under GPL-3.0 | See git history for contributors
@@ -379,17 +544,28 @@ index 0000000..1334cc4
 +    /** Standard LR4 band split (220 Hz–4.2 kHz for the vocal orb). */
 +    OFF,
 +
-+    /** Inbuilt real-time Mid/Side + band vocal extractor (zero extra files). */
++    /**
++     * Uses the shared fast 2-stem split (vocals + instrumental) from the `filesDir/stems/`
++     * pool, saving it there on first use. Falls back to the live Mid/Side + band split when
++     * the stems cannot be loaded.
++     */
 +    FAST_MID,
 +
-+    /** Uses pre-split Demucs stems via [PanSpaceEngine.processStems], falling back to [FAST_MID]. */
++    /**
++     * Uses the shared Demucs 4-stem split (drums, bass, other, vocals) from the same
++     * `filesDir/stems/` pool via [PanSpaceEngine.processStems], saving it there on first
++     * use. Uses the fast 2-stem split when the Demucs model is not installed, and falls back
++     * to the live band split when stems are unavailable.
++     */
 +    DEMUCS,
 +}
 +
 +/**
 + * Moves the music around the listener's head.
 + *
-+ * The engine works on the mixed stereo stream, so it adds no latency and needs no stems.
++ * The engine works on the mixed stereo stream, so it adds no latency. The 16D stem options
++ * can also take saved stems from the shared `filesDir/stems/` pool through
++ * [processStems], and fall back to the band split when the stems are not ready.
 + *
 + * - [PanSpaceMode.CENTRE] splits each frame into mid = (L + R) / 2 and side = (L - R) / 2.
 + *   The vocal/mid stays locked at the centre while the sides orbit 360° counter-clockwise.
@@ -1604,8 +1780,310 @@ index 0000000..1334cc4
 +        private const val WANDER_GLIDE = 0.08f
 +    }
 +}
+diff --git a/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceStemLoader.kt b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceStemLoader.kt
+new file mode 100644
+index 0000000..501eb48
+--- /dev/null
++++ b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceStemLoader.kt
+@@ -0,0 +1,296 @@
++/**
++ * Convx Project (C) 2026
++ * Licensed under GPL-3.0 | See git history for contributors
++ */
++
++package com.convx.music.playback.audio
++
++import android.content.Context
++import android.media.MediaDataSource
++import android.net.Uri
++import android.util.Log
++import com.convx.music.playback.smart.AudioDecoder
++import com.convx.music.playback.smart.MelSpectrogram
++import com.convx.music.playback.smart.StemQuality
++import com.convx.music.playback.smart.StemSeparator
++import com.convx.music.playback.smart.StemStore
++import java.io.RandomAccessFile
++import java.nio.ByteBuffer
++import java.util.concurrent.LinkedBlockingQueue
++import java.util.concurrent.ThreadPoolExecutor
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicInteger
++import kotlin.math.abs
++import kotlin.math.max
++import kotlin.math.roundToInt
++
++/**
++ * The shared stem pool for 16D. It reads and writes the same files as automix
++ * ([StemStore] under `filesDir/stems/`) through [StemSeparator], so a song split once is
++ * reused by either path.
++ */
++object PanSpaceStemPool {
++    val fastStems: List<String> = listOf("vocals", "instrumental")
++    val demucsStems: List<String> = listOf("drums", "bass", "other", "vocals")
++
++    /**
++     * Picks the stems present in the pool. Both the fast 2-stem set and the Demucs 4-stem
++     * set are accepted; [preferDemucs] only decides which one wins when both are saved.
++     */
++    fun pick(existing: (String) -> Boolean, preferDemucs: Boolean): List<String>? {
++        val hasFast = fastStems.all(existing)
++        val hasDemucs = demucsStems.all(existing)
++        return when {
++            preferDemucs && hasDemucs -> demucsStems
++            hasFast -> fastStems
++            hasDemucs -> demucsStems
++            else -> null
++        }
++    }
++
++    fun available(context: Context, songId: String, preferDemucs: Boolean): List<String>? =
++        pick({ StemStore.stem(context, songId, it).exists() }, preferDemucs)
++
++    /**
++     * Returns a complete stem set from the pool, splitting the song into it first when it is
++     * missing. Demucs falls back to the fast 2-stem split when its model is not installed
++     * because [StemSeparator.stemNames] chooses the stem list.
++     */
++    fun ensure(
++        context: Context,
++        songId: String,
++        uri: Uri,
++        durationSeconds: Int,
++        mode: PanSpaceStemMode,
++        isCurrent: () -> Boolean,
++    ): List<String>? {
++        val preferDemucs = mode == PanSpaceStemMode.DEMUCS
++        available(context, songId, preferDemucs)?.let { return it }
++        val quality = if (preferDemucs) StemQuality.DEMUCS else StemQuality.FAST
++        if (!StemSeparator.separate(context, songId, uri, durationSeconds, quality, isCurrent)) {
++            return null
++        }
++        return available(context, songId, preferDemucs)
++    }
++}
++
++/** Decoded stereo PCM for one 16D stem path, already resampled to the playback rate. */
++class PanSpaceStemTrack(
++    val songId: String,
++    val sampleRate: Int,
++    val vocals: ShortArray,
++    val rest: ShortArray,
++) {
++    val frames: Int get() = minOf(vocals.size, rest.size) / 2
++}
++
++/**
++ * Loads the 16D stems off the audio thread. [PanSpaceStemTrack] holds the vocal stem and one
++ * music stream (the instrumental for fast stems, or drums + bass + other for Demucs stems),
++ * both as interleaved 16-bit stereo at the player's sample rate.
++ */
++class PanSpaceStemLoader(context: Context) {
++    private val appContext = context.applicationContext
++    private val worker = ThreadPoolExecutor(
++        1,
++        1,
++        30L,
++        TimeUnit.SECONDS,
++        LinkedBlockingQueue(),
++    ) { runnable ->
++        Thread(runnable, "ConvxPanSpaceStems").apply { isDaemon = true }
++    }.apply { allowCoreThreadTimeOut(true) }
++    private val serial = AtomicInteger(0)
++
++    @Volatile private var cachedKey: String? = null
++    @Volatile private var cachedTrack: PanSpaceStemTrack? = null
++
++    fun cancel() {
++        serial.incrementAndGet()
++    }
++
++    fun request(
++        songId: String,
++        uri: Uri,
++        durationSeconds: Int,
++        mode: PanSpaceStemMode,
++        sampleRate: Int,
++        onReady: (PanSpaceStemTrack?) -> Unit,
++    ) {
++        val token = serial.incrementAndGet()
++        val key = "$songId|$mode|$sampleRate"
++        worker.execute {
++            if (token != serial.get()) return@execute
++            val cached = cachedTrack
++            if (cached != null && cachedKey == key) {
++                onReady(cached)
++                return@execute
++            }
++            // Drop the last track before a new split so the old PCM arrays are freed in time.
++            cachedKey = null
++            cachedTrack = null
++            val isCurrent = { token == serial.get() }
++            val track = try {
++                build(songId, uri, durationSeconds, mode, sampleRate, isCurrent)
++            } catch (error: Throwable) {
++                Log.w(TAG, "16D stem load failed for $songId", error)
++                null
++            }
++            if (token != serial.get()) return@execute
++            if (track != null) {
++                cachedKey = key
++                cachedTrack = track
++            }
++            onReady(track)
++        }
++    }
++
++    private fun build(
++        songId: String,
++        uri: Uri,
++        durationSeconds: Int,
++        mode: PanSpaceStemMode,
++        sampleRate: Int,
++        isCurrent: () -> Boolean,
++    ): PanSpaceStemTrack? {
++        val names = PanSpaceStemPool.ensure(appContext, songId, uri, durationSeconds, mode, isCurrent)
++            ?: return null
++        if (!isCurrent()) return null
++        val vocal = decodeStem(StemStore.vocals(appContext, songId), sampleRate, isCurrent)
++            ?: return null
++        var rest: FloatPcm? = null
++        for (name in names) {
++            if (name == "vocals") continue
++            val part = decodeStem(StemStore.stem(appContext, songId, name), sampleRate, isCurrent)
++                ?: return null
++            rest = rest?.let { mix(it, part) } ?: part
++        }
++        val restPcm = rest ?: return null
++        val frames = maxOf(vocal.left.size, vocal.right.size, restPcm.left.size, restPcm.right.size)
++        if (frames <= 0) return null
++        return PanSpaceStemTrack(
++            songId = songId,
++            sampleRate = sampleRate,
++            vocals = toInterleaved(vocal, frames),
++            rest = toInterleaved(restPcm, frames),
++        )
++    }
++
++    private fun decodeStem(
++        file: java.io.File,
++        targetRate: Int,
++        isCurrent: () -> Boolean,
++    ): FloatPcm? {
++        if (!file.exists()) return null
++        val source = FileMediaDataSource.open(file) ?: return null
++        val decoded = source.use {
++            AudioDecoder.decodeRegionStereo(
++                it,
++                0.0,
++                StemSeparator.MAX_SECONDS.toDouble(),
++                isCurrent,
++            )
++        } ?: return null
++        val pcm = decoded.first
++        val startSeconds = decoded.second
++        val inputRate = pcm.sampleRate
++        if (inputRate <= 0.0) return null
++        var left = pcm.left
++        var right = pcm.right
++        if (abs(inputRate - targetRate) > 1.0) {
++            left = resample(left, inputRate, targetRate.toDouble()) ?: return null
++            right = resample(right, inputRate, targetRate.toDouble()) ?: return null
++        }
++        // Decoding starts at the closest sync sample; pad so a late start still lines up with
++        // the playing position instead of moving the whole stem earlier.
++        val padFrames = (startSeconds * targetRate).roundToInt().coerceAtLeast(0)
++        if (padFrames > 0) {
++            left = padStart(left, padFrames)
++            right = padStart(right, padFrames)
++        }
++        return FloatPcm(left, right)
++    }
++
++    private fun resample(samples: FloatArray, inputRate: Double, outputRate: Double): FloatArray? {
++        if (samples.isEmpty() || inputRate <= 0.0 || outputRate <= 0.0) return null
++        MelSpectrogram.resample(samples, inputRate, outputRate)?.let { return it }
++        val outputSize = max(1, (samples.size * outputRate / inputRate).roundToInt())
++        val ratio = inputRate / outputRate
++        val output = FloatArray(outputSize)
++        for (index in 0 until outputSize) {
++            val position = index * ratio
++            val whole = position.toInt()
++            val fraction = (position - whole).toFloat()
++            val first = samples.getOrElse(whole) { 0f }
++            val second = samples.getOrElse(whole + 1) { 0f }
++            output[index] = first + (second - first) * fraction
++        }
++        return output
++    }
++
++    private fun padStart(samples: FloatArray, frames: Int): FloatArray {
++        if (frames <= 0) return samples
++        val padded = FloatArray(frames + samples.size)
++        samples.copyInto(padded, frames)
++        return padded
++    }
++
++    private fun mix(first: FloatPcm, second: FloatPcm): FloatPcm {
++        val frames = maxOf(first.left.size, first.right.size, second.left.size, second.right.size)
++        val left = FloatArray(frames)
++        val right = FloatArray(frames)
++        for (index in 0 until frames) {
++            if (index < first.left.size) left[index] += first.left[index]
++            if (index < first.right.size) right[index] += first.right[index]
++            if (index < second.left.size) left[index] += second.left[index]
++            if (index < second.right.size) right[index] += second.right[index]
++        }
++        return FloatPcm(left, right)
++    }
++
++    private fun toInterleaved(pcm: FloatPcm, frames: Int): ShortArray {
++        val output = ShortArray(frames * 2)
++        for (frame in 0 until frames) {
++            val left = if (frame < pcm.left.size) pcm.left[frame] else 0f
++            val right = if (frame < pcm.right.size) pcm.right[frame] else 0f
++            output[frame * 2] = toPcm16(left)
++            output[frame * 2 + 1] = toPcm16(right)
++        }
++        return output
++    }
++
++    private fun toPcm16(sample: Float): Short =
++        (sample.coerceIn(-1f, 1f) * 32768f).roundToInt().coerceIn(-32768, 32767).toShort()
++
++    private class FloatPcm(val left: FloatArray, val right: FloatArray)
++
++    private class FileMediaDataSource private constructor(
++        private val file: RandomAccessFile,
++    ) : MediaDataSource() {
++        private val channel = file.channel
++        private val size = channel.size()
++
++        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
++            if (size == 0) return 0
++            val read = channel.read(ByteBuffer.wrap(buffer, offset, size), position)
++            return if (read <= 0) -1 else read
++        }
++
++        override fun getSize(): Long = size
++
++        override fun close() {
++            runCatching { channel.close() }
++            runCatching { file.close() }
++        }
++
++        companion object {
++            fun open(file: java.io.File): FileMediaDataSource? = runCatching {
++                FileMediaDataSource(RandomAccessFile(file, "r"))
++            }.getOrNull()
++        }
++    }
++
++    private companion object {
++        const val TAG = "ConvxPanSpaceStems"
++    }
++}
 diff --git a/app/src/main/kotlin/com/convx/music/ui/screens/equalizer/axion/AxionEqScreen.kt b/app/src/main/kotlin/com/convx/music/ui/screens/equalizer/axion/AxionEqScreen.kt
-index 5d2e2ba..4068378 100644
+index 5d2e2ba..8b7cbba 100644
 --- a/app/src/main/kotlin/com/convx/music/ui/screens/equalizer/axion/AxionEqScreen.kt
 +++ b/app/src/main/kotlin/com/convx/music/ui/screens/equalizer/axion/AxionEqScreen.kt
 @@ -44,8 +44,19 @@ import kotlin.math.abs
@@ -1628,7 +2106,7 @@ index 5d2e2ba..4068378 100644
  import com.convx.music.eq.data.ParametricEQBand
  import androidx.compose.foundation.text.KeyboardOptions
  import androidx.compose.ui.text.input.KeyboardType
-@@ -69,6 +76,12 @@ fun AxionEqScreen(
+@@ -69,6 +80,12 @@ fun AxionEqScreen(
      val preamp by viewModel.preamp.collectAsStateWithLifecycle()
      val (spatialAudio, onSpatialAudioChange) = rememberPreference(SpatialAudioKey, false)
      val (bitPerfect) = rememberPreference(BitPerfectKey, false)
@@ -1641,7 +2119,7 @@ index 5d2e2ba..4068378 100644
      val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
      val importSucceeded by viewModel.importSucceeded.collectAsStateWithLifecycle()
      val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-@@ -128,6 +138,33 @@ fun AxionEqScreen(
+@@ -128,6 +145,33 @@ fun AxionEqScreen(
                  )
              )
  
@@ -1675,7 +2153,7 @@ index 5d2e2ba..4068378 100644
              SingleChoiceSegmentedButtonRow(
                  modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
              ) {
-@@ -206,6 +226,180 @@ fun AxionEqScreen(
+@@ -206,6 +250,180 @@ fun AxionEqScreen(
      }
  }
  
@@ -1857,7 +2335,7 @@ index 5d2e2ba..4068378 100644
  private fun SimpleEqMode(
      bandGains: FloatArray,
 diff --git a/app/src/main/res/values/convx_strings.xml b/app/src/main/res/values/convx_strings.xml
-index a45a24f..795921c 100644
+index a45a24f..af19812 100644
 --- a/app/src/main/res/values/convx_strings.xml
 +++ b/app/src/main/res/values/convx_strings.xml
 @@ -469,6 +469,29 @@
@@ -1892,10 +2370,10 @@ index a45a24f..795921c 100644
      <string name="spatial_audio_description">Widens stereo tracks for a more immersive, out-of-the-head feel on headphones</string>
 diff --git a/app/src/test/kotlin/com/convx/music/playback/audio/PanSpaceEngineTest.kt b/app/src/test/kotlin/com/convx/music/playback/audio/PanSpaceEngineTest.kt
 new file mode 100644
-index 0000000..a404d86
+index 0000000..4431fb0
 --- /dev/null
 +++ b/app/src/test/kotlin/com/convx/music/playback/audio/PanSpaceEngineTest.kt
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,393 @@
 +/**
 + * Convx Project (C) 2026
 + * Licensed under GPL-3.0 | See git history for contributors
@@ -2087,6 +2565,30 @@ index 0000000..a404d86
 +        )
 +    }
 +
++    /** 16D with saved stems must use the vocal stem for the voice ball and the rest stem for the music ball. */
++    @Test
++    fun sixteenDProcessStemsUsesTheSavedStems() {
++        val frames = 8_000
++        val from = 2_000
++        val until = 4_000
++
++        val vocalPcm = centredTone(frames, 2_000.0)
++        val emptyRest = ShortArray(frames * 2)
++        engine(PanSpaceMode.SIXTEEN_D, 1f, rateHz = 1f).processStems(vocalPcm, emptyRest, frames, 44_100)
++        assertTrue(
++            "vocal stem is not on the right",
++            rms(vocalPcm, 1, from, until) > rms(vocalPcm, 0, from, until),
++        )
++
++        val restOutput = ShortArray(frames * 2)
++        val restPcm = centredTone(frames, 1_000.0, amplitude = 3_000)
++        engine(PanSpaceMode.SIXTEEN_D, 1f, rateHz = 1f).processStems(restOutput, restPcm, frames, 44_100)
++        assertTrue(
++            "rest stem is not on the left",
++            rms(restOutput, 0, from, until) > rms(restOutput, 1, from, until),
++        )
++    }
++
 +    /** A voice placed to one side must delay the far ear more than the near ear. */
 +    @Test
 +    fun aVoiceAtTheSideDelaysTheFarEar() {
@@ -2263,5 +2765,61 @@ index 0000000..a404d86
 +                assertTrue("$mode overflowed at $index", pcm[index] in Short.MIN_VALUE..Short.MAX_VALUE)
 +            }
 +        }
++    }
++}
+diff --git a/app/src/test/kotlin/com/convx/music/playback/audio/PanSpaceStemPoolTest.kt b/app/src/test/kotlin/com/convx/music/playback/audio/PanSpaceStemPoolTest.kt
+new file mode 100644
+index 0000000..8f5a67f
+--- /dev/null
++++ b/app/src/test/kotlin/com/convx/music/playback/audio/PanSpaceStemPoolTest.kt
+@@ -0,0 +1,50 @@
++/**
++ * Convx Project (C) 2026
++ * Licensed under GPL-3.0 | See git history for contributors
++ */
++
++package com.convx.music.playback.audio
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Test
++
++class PanSpaceStemPoolTest {
++
++    private fun saved(vararg names: String) = { name: String -> name in names }
++
++    @Test
++    fun emptyPoolReturnsNull() {
++        assertNull(PanSpaceStemPool.pick(saved(), preferDemucs = false))
++        assertNull(PanSpaceStemPool.pick(saved(), preferDemucs = true))
++    }
++
++    @Test
++    fun partialStemSetIsNotReused() {
++        assertNull(PanSpaceStemPool.pick(saved("vocals"), preferDemucs = false))
++        assertNull(
++            PanSpaceStemPool.pick(saved("vocals", "drums", "bass"), preferDemucs = true),
++        )
++    }
++
++    @Test
++    fun fastStemsAreReusedForEitherMode() {
++        val pool = saved("vocals", "instrumental")
++        assertEquals(PanSpaceStemPool.fastStems, PanSpaceStemPool.pick(pool, preferDemucs = false))
++        assertEquals(PanSpaceStemPool.fastStems, PanSpaceStemPool.pick(pool, preferDemucs = true))
++    }
++
++    @Test
++    fun demucsStemsAreReusedForEitherMode() {
++        val pool = saved("drums", "bass", "other", "vocals")
++        assertEquals(PanSpaceStemPool.demucsStems, PanSpaceStemPool.pick(pool, preferDemucs = true))
++        assertEquals(PanSpaceStemPool.demucsStems, PanSpaceStemPool.pick(pool, preferDemucs = false))
++    }
++
++    @Test
++    fun preferDemucsPicksTheFourStemSetWhenBothExist() {
++        val pool = saved("vocals", "instrumental", "drums", "bass", "other")
++        assertEquals(PanSpaceStemPool.demucsStems, PanSpaceStemPool.pick(pool, preferDemucs = true))
++        assertEquals(PanSpaceStemPool.fastStems, PanSpaceStemPool.pick(pool, preferDemucs = false))
 +    }
 +}
