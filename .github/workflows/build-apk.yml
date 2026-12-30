@@ -73,4 +73,4 @@ jobs:
           path: src/app/build/outputs/apk/universalGms/debug/*.apk
           if-no-files-found: error
 
-# rebuilt for the 2026-12-30 pan-space patch
+# rebuilt for the 2026-12-30 pan-space patch (actions re-enabled)
