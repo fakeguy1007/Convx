@@ -1167,7 +1167,7 @@ index 0000000..c3a6ac3
 +    private fun dome(pcm: ShortArray, frames: Int, sampleRate: Int, depth: Float) {
 +        reverb.setPreDelayMs(sampleRate, GAP_MS_16D)
 +        overheadPeakLeft.setPeaking(sampleRate, DOME_OVERHEAD_PEAK_HZ, DOME_OVERHEAD_PEAK_Q, DOME_OVERHEAD_PEAK_DB * depth)
-+        overheadDipLeft.setPeaking(sampleRate, DOME_OVERHEAD_DIP_HZ, DOME_OVERHEAD_DIP_Q, DOME_OVERHEAD_DIP_DB * depth)
++        overheadDipLeft.setPeaking(sampleRate, DOME_OVERHEAD_DIP_HZ, OVERHEAD_DIP_Q, DOME_OVERHEAD_DIP_DB * depth)
 +        overheadPeakRight.copyCoefficientsFrom(overheadPeakLeft)
 +        overheadDipRight.copyCoefficientsFrom(overheadDipLeft)
 +        val bufSize = domeBufLeft.size
