@@ -1,0 +1,2825 @@
+diff --git a/app/src/main/kotlin/com/convx/music/constants/PreferenceKeys.kt b/app/src/main/kotlin/com/convx/music/constants/PreferenceKeys.kt
+index cac9978..c701ac0 100644
+--- a/app/src/main/kotlin/com/convx/music/constants/PreferenceKeys.kt
++++ b/app/src/main/kotlin/com/convx/music/constants/PreferenceKeys.kt
+@@ -202,6 +202,19 @@ val SpatialAudioKey = booleanPreferencesKey("spatialAudio")
+ /** Center-channel reduction for a stereo karaoke mix. */
+ val VocalSuppressionKey = floatPreferencesKey("vocalSuppression")
+ 
++/** Surround placement ([com.convx.music.playback.audio.PanSpaceAudioProcessor]): OFF, CENTRE, EIGHT_D, SIXTEEN_D or DOME. */
++val PanSpaceModeKey = stringPreferencesKey("panSpaceMode")
++/** How strong the effect is, 0..1. */
++val PanSpaceAmountKey = floatPreferencesKey("panSpaceAmount")
++/** Turn speed of the balls, in turns per second. */
++val PanSpaceRateKey = floatPreferencesKey("panSpaceRate")
++/** Optional stereo room reverb around the orbiting sound (off by default). */
++val PanSpaceReverbKey = booleanPreferencesKey("panSpaceReverb")
++/** How strong the optional room reverb is, 0..1. */
++val PanSpaceReverbAmountKey = floatPreferencesKey("panSpaceReverbAmount")
++/** 16D stem-split source ([com.convx.music.playback.audio.PanSpaceStemMode]): OFF, FAST_MID or DEMUCS. */
++val PanSpaceStemModeKey = stringPreferencesKey("panSpaceStemMode")
++
+ // JioSaavn streaming
+ val EnableSaavnStreamingKey = booleanPreferencesKey("enableSaavnStreaming")
+ val SaavnAudioQualityKey    = stringPreferencesKey("saavnAudioQuality")
+diff --git a/app/src/main/kotlin/com/convx/music/playback/MusicService.kt b/app/src/main/kotlin/com/convx/music/playback/MusicService.kt
+index dc35b91..8e4348c 100644
+--- a/app/src/main/kotlin/com/convx/music/playback/MusicService.kt
++++ b/app/src/main/kotlin/com/convx/music/playback/MusicService.kt
+@@ -166,6 +166,12 @@ import com.convx.music.constants.PreventDuplicateTracksInQueueKey
+ import com.convx.music.constants.SimilarContent
+ import com.convx.music.constants.SkipSilenceInstantKey
+ import com.convx.music.constants.BitPerfectKey
++import com.convx.music.constants.PanSpaceAmountKey
++import com.convx.music.constants.PanSpaceModeKey
++import com.convx.music.constants.PanSpaceRateKey
++import com.convx.music.constants.PanSpaceReverbAmountKey
++import com.convx.music.constants.PanSpaceReverbKey
++import com.convx.music.constants.PanSpaceStemModeKey
+ import com.convx.music.constants.SpatialAudioKey
+ import com.convx.music.constants.VocalSuppressionKey
+ import com.convx.music.constants.SkipSilenceKey
+@@ -217,6 +223,10 @@ import com.convx.music.playback.audio.DjMixPlan
+ import com.convx.music.playback.audio.DjMixTier
+ import com.convx.music.playback.audio.LosslessStallWatchdogAudioProcessor
+ import com.convx.music.playback.audio.SilenceDetectorAudioProcessor
++import com.convx.music.playback.audio.PanSpaceAudioProcessor
++import com.convx.music.playback.audio.PanSpaceEngine
++import com.convx.music.playback.audio.PanSpaceMode
++import com.convx.music.playback.audio.PanSpaceStemMode
+ import com.convx.music.playback.audio.SpatialAudioProcessor
+ import com.convx.music.playback.audio.VocalSuppressionAudioProcessor
+ import com.convx.music.playback.queues.EmptyQueue
+@@ -413,6 +423,12 @@ class MusicService :
+     private var cachedBitPerfect = false
+     private var cachedOffloadEnabled = false
+     private var cachedSpatialAudio = false
++    private var cachedPanSpaceMode = PanSpaceMode.OFF
++    private var cachedPanSpaceAmount = 0f
++    private var cachedPanSpaceRate = PanSpaceEngine.DEFAULT_RATE_HZ
++    private var cachedPanSpaceReverb = false
++    private var cachedPanSpaceReverbAmount = 0.5f
++    private var cachedPanSpaceStemMode = PanSpaceStemMode.OFF
+     private var cachedVocalSuppression = 0f
+ 
+     private var crossfade: CrossfadeController? = null
+@@ -527,6 +543,7 @@ class MusicService :
+     private val playerEqualizers = HashMap<Player, CustomEqualizerAudioProcessor>()
+     private val playerStallWatchdogs = HashMap<Player, LosslessStallWatchdogAudioProcessor>()
+     private val playerSpatialProcessors = HashMap<Player, SpatialAudioProcessor>()
++    private val playerPanSpaceProcessors = HashMap<Player, PanSpaceAudioProcessor>()
+     private val playerVocalSuppressionProcessors = HashMap<Player, VocalSuppressionAudioProcessor>()
+ 
+     private val instantSilenceSkipEnabled = MutableStateFlow(false)
+@@ -934,6 +951,7 @@ class MusicService :
+                 // Perfect for the same reason the EQ does — the toggle's own value is
+                 // left alone and restores when Bit Perfect goes back off.
+                 audioEffects.applySpatialAudio()
++                audioEffects.applyPanSpace()
+                 audioEffects.applyVocalSuppression()
+ 
+                 if (bitPerfect) {
+@@ -954,6 +972,54 @@ class MusicService :
+                 audioEffects.applySpatialAudio()
+             }
+ 
++        dataStore.data
++            .map { it[PanSpaceModeKey].toEnum(PanSpaceMode.OFF) }
++            .distinctUntilChanged()
++            .collectLatest(scope) { mode ->
++                cachedPanSpaceMode = mode
++                audioEffects.applyPanSpace()
++            }
++
++        dataStore.data
++            .map { it[PanSpaceAmountKey] ?: 0.5f }
++            .distinctUntilChanged()
++            .collectLatest(scope) { amount ->
++                cachedPanSpaceAmount = amount.coerceIn(0f, 1f)
++                audioEffects.applyPanSpace()
++            }
++
++        dataStore.data
++            .map { it[PanSpaceRateKey] ?: PanSpaceEngine.DEFAULT_RATE_HZ }
++            .distinctUntilChanged()
++            .collectLatest(scope) { rate ->
++                cachedPanSpaceRate = rate.coerceIn(PanSpaceEngine.MIN_RATE_HZ, PanSpaceEngine.MAX_RATE_HZ)
++                audioEffects.applyPanSpace()
++            }
++
++        dataStore.data
++            .map { it[PanSpaceReverbKey] ?: false }
++            .distinctUntilChanged()
++            .collectLatest(scope) { enabled ->
++                cachedPanSpaceReverb = enabled
++                audioEffects.applyPanSpace()
++            }
++
++        dataStore.data
++            .map { it[PanSpaceReverbAmountKey] ?: 0.5f }
++            .distinctUntilChanged()
++            .collectLatest(scope) { amount ->
++                cachedPanSpaceReverbAmount = amount.coerceIn(0f, 1f)
++                audioEffects.applyPanSpace()
++            }
++
++        dataStore.data
++            .map { it[PanSpaceStemModeKey].toEnum(PanSpaceStemMode.OFF) }
++            .distinctUntilChanged()
++            .collectLatest(scope) { stemMode ->
++                cachedPanSpaceStemMode = stemMode
++                audioEffects.applyPanSpace()
++            }
++
+         dataStore.data
+             .map { it[VocalSuppressionKey] ?: 0f }
+             .distinctUntilChanged()
+@@ -1426,17 +1492,24 @@ class MusicService :
+         val djDelay = DelayAudioProcessor()
+         val djAmbience = DjAmbienceAudioProcessor()
+         val spatialProcessor = SpatialAudioProcessor()
++        val panSpaceProcessor = PanSpaceAudioProcessor(applicationContext)
+         val vocalSuppressionProcessor = VocalSuppressionAudioProcessor()
+         // Use cached preferences; reading DataStore here could stall player creation during crossfade.
+         silenceProcessor.instantModeEnabled = cachedSkipSilence && cachedSkipSilenceInstant && !roomPlaybackBridge.jamActive.value
+         spatialProcessor.enabled = cachedSpatialAudio && !cachedBitPerfect
++        panSpaceProcessor.mode = if (cachedBitPerfect) PanSpaceMode.OFF else cachedPanSpaceMode
++        panSpaceProcessor.amount = cachedPanSpaceAmount
++        panSpaceProcessor.rateHz = cachedPanSpaceRate
++        panSpaceProcessor.reverbEnabled = cachedPanSpaceReverb && !cachedBitPerfect
++        panSpaceProcessor.reverbAmount = cachedPanSpaceReverbAmount
++        panSpaceProcessor.stemMode = cachedPanSpaceStemMode
+         vocalSuppressionProcessor.amount = if (cachedBitPerfect) 0f else cachedVocalSuppression
+ 
+         val player = ExoPlayer.Builder(this)
+             .setMediaSourceFactory(streamResolver.createMediaSourceFactory())
+             .setRenderersFactory(
+                 streamResolver.createRenderersFactory(
+-                    eqProcessor, silenceProcessor, stallWatchdog, bpmAnalyzer, spatialProcessor, vocalSuppressionProcessor,
++                    eqProcessor, silenceProcessor, stallWatchdog, bpmAnalyzer, spatialProcessor, panSpaceProcessor, vocalSuppressionProcessor,
+                     djFilter, djTail, djDelay, djAmbience, analysisOnly,
+                 )
+             )
+@@ -1470,7 +1543,36 @@ class MusicService :
+             playerEqualizers[player] = eqProcessor
+             playerStallWatchdogs[player] = stallWatchdog
+             playerSpatialProcessors[player] = spatialProcessor
++            playerPanSpaceProcessors[player] = panSpaceProcessor
+             playerVocalSuppressionProcessors[player] = vocalSuppressionProcessor
++            player.addListener(object : Player.Listener {
++                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
++                    val id = mediaItem?.mediaId
++                    if (id == null) {
++                        panSpaceProcessor.setTrack(null, null, 0)
++                    } else {
++                        val uri = if (id.startsWith("content://") || id.startsWith("file://")) {
++                            Uri.parse(id)
++                        } else {
++                            "https://music.youtube.com/watch?v=$id".toUri()
++                        }
++                        val durationMs = mediaItem.mediaMetadata.durationMs ?: 0L
++                        panSpaceProcessor.setTrack(
++                            id,
++                            uri,
++                            (durationMs / 1_000L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
++                        )
++                    }
++                }
++
++                override fun onPositionDiscontinuity(
++                    oldPosition: Player.PositionInfo,
++                    newPosition: Player.PositionInfo,
++                    reason: Int,
++                ) {
++                    panSpaceProcessor.onPlaybackPosition(newPosition.positionMs)
++                }
++            })
+         }
+         djEngine.registerPlayer(player, bpmAnalyzer, djFilter, djTail, djDelay, djAmbience)
+ 
+@@ -1488,6 +1590,7 @@ class MusicService :
+         playerSilenceProcessors.remove(target)
+         playerStallWatchdogs.remove(target)
+         playerSpatialProcessors.remove(target)
++        playerPanSpaceProcessors.remove(target)
+         playerVocalSuppressionProcessors.remove(target)
+         target.release()
+     }
+@@ -2499,6 +2602,19 @@ class MusicService :
+             playerSpatialProcessors.values.forEach { it.enabled = on }
+         }
+ 
++        /** Surround placement rewrites samples too, so it is held off while Bit Perfect is on. */
++        fun applyPanSpace() {
++            val mode = if (cachedBitPerfect) PanSpaceMode.OFF else cachedPanSpaceMode
++            playerPanSpaceProcessors.values.forEach { processor ->
++                processor.mode = mode
++                processor.amount = cachedPanSpaceAmount
++                processor.rateHz = cachedPanSpaceRate
++                processor.reverbEnabled = cachedPanSpaceReverb && !cachedBitPerfect
++                processor.reverbAmount = cachedPanSpaceReverbAmount
++                processor.stemMode = cachedPanSpaceStemMode
++            }
++        }
++
+         fun applyVocalSuppression() {
+             val amount = if (cachedBitPerfect) 0f else cachedVocalSuppression
+             playerVocalSuppressionProcessors.values.forEach { it.amount = amount }
+@@ -3812,6 +3928,7 @@ class MusicService :
+             stallWatchdog: LosslessStallWatchdogAudioProcessor,
+             bpmAnalyzer: TrackAnalyzerAudioProcessor,
+             spatialProcessor: SpatialAudioProcessor,
++            panSpaceProcessor: PanSpaceAudioProcessor,
+             vocalSuppressionProcessor: VocalSuppressionAudioProcessor,
+             djFilter: DjFilterAudioProcessor,
+             djTail: DjTailAudioProcessor,
+@@ -3840,6 +3957,7 @@ class MusicService :
+                                 // untouched mix, before the DJ chain so a transition's own
+                                 // low end isn't fed back in by the widener's crossfeed.
+                                 spatialProcessor,
++                                panSpaceProcessor,
+                                 vocalSuppressionProcessor,
+                                 djFilter,
+                                 djTail,
+diff --git a/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceAudioProcessor.kt b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceAudioProcessor.kt
+new file mode 100644
+index 0000000..76edf18
+--- /dev/null
++++ b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceAudioProcessor.kt
+@@ -0,0 +1,250 @@
++/**
++ * Convx Project (C) 2026
++ * Licensed under GPL-3.0 | See git history for contributors
++ */
++
++package com.convx.music.playback.audio
++
++import android.content.Context
++import android.net.Uri
++import androidx.media3.common.C
++import androidx.media3.common.audio.AudioProcessor
++import androidx.media3.common.audio.BaseAudioProcessor
++import androidx.media3.common.util.UnstableApi
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++
++/**
++ * Runs [PanSpaceEngine] inside ExoPlayer's PCM processor pipeline: each mode moves the music
++ * around the listener's head.
++ *
++ * Like the widen and EQ processors it rewrites samples, so the service forces it off while
++ * Bit Perfect is on. Formats other than 16-bit stereo bypass it without failing playback.
++ *
++ * For 16D stem modes the processor asks [PanSpaceStemLoader] for the saved stems of the
++ * current song and reads them at the playing position. The decode, split and resample run
++ * on a worker thread; until the stems are ready, or if they fail, the band split runs.
++ */
++@UnstableApi
++class PanSpaceAudioProcessor(
++    context: Context? = null,
++) : BaseAudioProcessor() {
++
++    @Volatile
++    var mode: PanSpaceMode = PanSpaceMode.OFF
++
++    @Volatile
++    var amount: Float = 0f
++
++    @Volatile
++    var rateHz: Float = PanSpaceEngine.DEFAULT_RATE_HZ
++
++    @Volatile
++    var reverbEnabled: Boolean = false
++
++    @Volatile
++    var reverbAmount: Float = 0.5f
++
++    @Volatile
++    var stemMode: PanSpaceStemMode = PanSpaceStemMode.OFF
++
++    private val engine = PanSpaceEngine()
++    private val stemLoader = context?.let { PanSpaceStemLoader(it) }
++    private var samples = ShortArray(0)
++    private var stemVocalBlock = ShortArray(0)
++    private var stemRestBlock = ShortArray(0)
++    private var borrowedOutput = AudioProcessor.EMPTY_BUFFER
++
++    @Volatile
++    private var trackSongId: String? = null
++
++    @Volatile
++    private var trackUri: Uri? = null
++
++    @Volatile
++    private var trackDurationSeconds = 0
++
++    @Volatile
++    private var trackGeneration = 0L
++
++    @Volatile
++    private var anchorPositionMs = 0L
++
++    @Volatile
++    private var anchorVersion = 0L
++
++    @Volatile
++    private var stemTrack: PanSpaceStemTrack? = null
++
++    @Volatile
++    private var requestedKey: String? = null
++
++    private var seenTrackGeneration = 0L
++    private var seenAnchorVersion = 0L
++    private var streamStarted = false
++    private var streamBaseFrame = 0L
++    private var streamFramesProcessed = 0L
++
++    /** Sets the song whose stems the 16D mode should use. Called on the player thread. */
++    fun setTrack(songId: String?, uri: Uri?, durationSeconds: Int) {
++        if (songId != trackSongId) {
++            trackSongId = songId
++            stemTrack = null
++            requestedKey = null
++            stemLoader?.cancel()
++        }
++        trackUri = uri
++        trackDurationSeconds = durationSeconds
++        anchorPositionMs = 0L
++        anchorVersion++
++        trackGeneration++
++    }
++
++    /** Keeps the stem read position aligned with a seek or a track start. */
++    fun onPlaybackPosition(positionMs: Long) {
++        anchorPositionMs = positionMs.coerceAtLeast(0L)
++        anchorVersion++
++    }
++
++    override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
++        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT ||
++            inputAudioFormat.channelCount != 2 || inputAudioFormat.sampleRate <= 0
++        ) {
++            return AudioProcessor.AudioFormat.NOT_SET
++        }
++        return inputAudioFormat
++    }
++
++    override fun onFlush() {
++        engine.reset()
++        streamStarted = false
++        streamFramesProcessed = 0L
++        borrowedOutput = AudioProcessor.EMPTY_BUFFER
++    }
++
++    override fun onReset() {
++        engine.reset()
++        stemLoader?.cancel()
++        stemTrack = null
++        requestedKey = null
++        trackSongId = null
++        trackUri = null
++        anchorPositionMs = 0L
++        anchorVersion++
++        seenTrackGeneration = trackGeneration
++        seenAnchorVersion = anchorVersion
++        streamStarted = false
++        streamFramesProcessed = 0L
++        samples = ShortArray(0)
++        stemVocalBlock = ShortArray(0)
++        stemRestBlock = ShortArray(0)
++        borrowedOutput = AudioProcessor.EMPTY_BUFFER
++    }
++
++    override fun queueInput(inputBuffer: ByteBuffer) {
++        val byteCount = inputBuffer.remaining()
++        if (byteCount == 0) return
++        borrowedOutput = AudioProcessor.EMPTY_BUFFER
++
++        engine.mode = mode
++        engine.amount = amount
++        engine.rateHz = rateHz
++        engine.reverbEnabled = reverbEnabled
++        engine.reverbAmount = reverbAmount
++        engine.stemMode = stemMode
++        val sampleRate = inputAudioFormat.sampleRate
++        if (!engine.isAudible() || inputAudioFormat.encoding != C.ENCODING_PCM_16BIT ||
++            inputAudioFormat.channelCount != 2 || sampleRate <= 0
++        ) {
++            engine.reset()
++            borrowedOutput = inputBuffer.slice().order(ByteOrder.nativeOrder())
++            inputBuffer.position(inputBuffer.limit())
++            return
++        }
++
++        val generation = trackGeneration
++        if (generation != seenTrackGeneration) {
++            seenTrackGeneration = generation
++            engine.reset()
++            streamStarted = false
++            streamFramesProcessed = 0L
++        }
++        val anchor = anchorVersion
++        if (anchor != seenAnchorVersion) {
++            seenAnchorVersion = anchor
++            streamStarted = false
++            streamFramesProcessed = 0L
++        }
++        if (!streamStarted) {
++            streamBaseFrame = anchorPositionMs * sampleRate / 1_000L
++            streamFramesProcessed = 0L
++            streamStarted = true
++        }
++        requestStemsIfNeeded(sampleRate)
++
++        val outputBuffer = replaceOutputBuffer(byteCount).order(ByteOrder.nativeOrder())
++        val frameCount = byteCount / BYTES_PER_FRAME
++        val sampleCount = frameCount * CHANNELS
++        if (samples.size < sampleCount) samples = ShortArray(sampleCount)
++        inputBuffer.order(ByteOrder.nativeOrder())
++        repeat(sampleCount) { samples[it] = inputBuffer.short }
++
++        val absoluteFrame = streamBaseFrame + streamFramesProcessed
++        val useStems = processWithStems(absoluteFrame, frameCount, sampleRate, sampleCount)
++        if (!useStems) {
++            engine.process(samples, frameCount, sampleRate)
++        }
++        val outputSamples = if (useStems) stemVocalBlock else samples
++        repeat(sampleCount) { outputBuffer.putShort(outputSamples[it]) }
++        streamFramesProcessed += frameCount
++        outputBuffer.put(inputBuffer)
++        outputBuffer.flip()
++    }
++
++    /** Runs the 16D stem path when the saved stems cover this block; false falls back. */
++    private fun processWithStems(
++        absoluteFrame: Long,
++        frameCount: Int,
++        sampleRate: Int,
++        sampleCount: Int,
++    ): Boolean {
++        if (mode != PanSpaceMode.SIXTEEN_D || stemMode == PanSpaceStemMode.OFF) return false
++        val track = stemTrack ?: return false
++        if (track.songId != trackSongId || track.sampleRate != sampleRate) return false
++        if (absoluteFrame < 0L || absoluteFrame + frameCount > track.frames) return false
++        val sourceOffset = (absoluteFrame * CHANNELS).toInt()
++        if (stemVocalBlock.size < sampleCount) stemVocalBlock = ShortArray(sampleCount)
++        if (stemRestBlock.size < sampleCount) stemRestBlock = ShortArray(sampleCount)
++        System.arraycopy(track.vocals, sourceOffset, stemVocalBlock, 0, sampleCount)
++        System.arraycopy(track.rest, sourceOffset, stemRestBlock, 0, sampleCount)
++        engine.processStems(stemVocalBlock, stemRestBlock, frameCount, sampleRate)
++        return true
++    }
++
++    private fun requestStemsIfNeeded(sampleRate: Int) {
++        val loader = stemLoader ?: return
++        if (mode != PanSpaceMode.SIXTEEN_D || stemMode == PanSpaceStemMode.OFF) return
++        val songId = trackSongId ?: return
++        val uri = trackUri ?: return
++        val key = "$songId|$stemMode|$sampleRate"
++        if (key == requestedKey) return
++        requestedKey = key
++        loader.request(songId, uri, trackDurationSeconds, stemMode, sampleRate) { loaded ->
++            if (requestedKey == key) stemTrack = loaded
++        }
++    }
++
++    override fun getOutput(): ByteBuffer {
++        val processed = super.getOutput()
++        val borrowed = borrowedOutput
++        borrowedOutput = AudioProcessor.EMPTY_BUFFER
++        return if (borrowed.hasRemaining()) borrowed else processed
++    }
++
++    override fun isEnded(): Boolean = super.isEnded() && !borrowedOutput.hasRemaining()
++
++    private companion object {
++        const val BYTES_PER_FRAME = 4
++        const val CHANNELS = 2
++    }
++}
+diff --git a/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceEngine.kt b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceEngine.kt
+new file mode 100644
+index 0000000..c3a6ac3
+--- /dev/null
++++ b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceEngine.kt
+@@ -0,0 +1,1277 @@
++/**
++ * Convx Project (C) 2026
++ * Licensed under GPL-3.0 | See git history for contributors
++ */
++
++package com.convx.music.playback.audio
++
++import kotlin.math.PI
++import kotlin.math.abs
++import kotlin.math.cos
++import kotlin.math.exp
++import kotlin.math.min
++import kotlin.math.pow
++import kotlin.math.sin
++import kotlin.math.sqrt
++import kotlin.math.tanh
++import kotlin.random.Random
++
++/** How [PanSpaceEngine] moves the music around the listener. */
++enum class PanSpaceMode {
++    /** Passes every sample through untouched. */
++    OFF,
++
++    /** Keeps the centre (the vocal) in front and turns only the sides. */
++    CENTRE,
++
++    /** Turns the whole mix as one ball, vocal included, at [PanSpaceEngine.rateHz]. */
++    EIGHT_D,
++
++    /** Turns two balls in opposite directions: one for the voice range, one for the rest. */
++    SIXTEEN_D,
++
++    /** Anchors bass at the centre and places everything else in a static 360° + overhead dome. */
++    DOME,
++}
++
++/** How [PanSpaceMode.SIXTEEN_D] separates the vocal orb from the music orb. */
++enum class PanSpaceStemMode {
++    /** Standard LR4 band split (220 Hz–4.2 kHz for the vocal orb). */
++    OFF,
++
++    /**
++     * Uses the shared fast 2-stem split (vocals + instrumental) from the `filesDir/stems/`
++     * pool, saving it there on first use. Falls back to the live Mid/Side + band split when
++     * the stems cannot be loaded.
++     */
++    FAST_MID,
++
++    /**
++     * Uses the shared Demucs 4-stem split (drums, bass, other, vocals) from the same
++     * `filesDir/stems/` pool via [PanSpaceEngine.processStems], saving it there on first
++     * use. Uses the fast 2-stem split when the Demucs model is not installed, and falls back
++     * to the live band split when stems are unavailable.
++     */
++    DEMUCS,
++}
++
++/**
++ * Moves the music around the listener's head.
++ *
++ * The engine works on the mixed stereo stream, so it adds no latency. The 16D stem options
++ * can also take saved stems from the shared `filesDir/stems/` pool through
++ * [processStems], and fall back to the band split when the stems are not ready.
++ *
++ * - [PanSpaceMode.CENTRE] splits each frame into mid = (L + R) / 2 and side = (L - R) / 2.
++ *   The vocal/mid stays locked at the centre while the sides orbit 360° counter-clockwise.
++ * - [PanSpaceMode.EIGHT_D] keeps bass (<150 Hz) at the centre and orbits the mix
++ *   counter-clockwise with an extra pre-delay gap, open front pass, and back tailing halo.
++ * - [PanSpaceMode.SIXTEEN_D] keeps bass (<150 Hz) at the centre, orbits the vocal band
++ *   clockwise on the outer ring while arcing it overhead above the head with elevation EQ,
++ *   and orbits low-mid (inner) + highs (middle) anti-clockwise together with a wider
++ *   pre-delay gap and extra spacious stereo room halo.
++ * - [PanSpaceMode.DOME] keeps only bass (<150 Hz) anchored at the centre and feeds the
++ *   entire >150 Hz mix into a 16-speaker Fibonacci sphere with prime-spaced delays and
++ *   all-pass diffusion, creating an enveloping "inside the music" shell with no ringing.
++ *
++ * The left and right channels stay apart. Only the bass below [BASS_LOCK_HZ] is summed to
++ * mono and kept in the centre, so the kick and the sub do not fly around. A phase-matched
++ * 4th-order split takes the bass out of the moving path: the high part is inverted, so bass
++ * and body add up flat across the cut frequency.
++ *
++ * A turn keeps the stereo image of the track. In front of the face the image is unchanged;
++ * at the sides it narrows a little, so the ball holds together.
++ *
++ * Several cues make a move sound like it goes around the head and not along a wire:
++ *
++ * - Ear delay: the far ear hears the ball up to [MAX_DELAY_SECONDS] later.
++ * - Head shadow: a low-pass on the far ear, so the ball gets darker as it goes behind.
++ * - Room tail: a stereo Schroeder reverb (four damped combs and two all-passes per ear)
++ *   that gets stronger behind the head, so the listener hears a real space.
++ * - Outer-ear shaping (pinna): a presence lift near 3.2 kHz and a notch near 7.8 kHz when the
++ *   ball is in front, and a darker top end when it is behind.
++ * - Front lift: the ball is louder as it crosses the forehead, so it feels closer.
++ *
++ * Each ball owns its own ear delay, head shadow and outer-ear filters, so the two balls in
++ * [PanSpaceMode.SIXTEEN_D] do not share one position.
++ *
++ * [amount] scales every cue: panning gains, ear delay, head shadow, outer-ear shape, front
++ * lift, crossfeed and room tail all blend back to the plain stereo track together.
++ *
++ * The orbit speed drifts slowly at random, so the move never repeats the same pattern.
++ * Peaks above 0.9 are soft-clipped, so the output stays inside 16 bits.
++ *
++ * The band split is a filter, not a stem separator: a snare or a bright guitar can land in
++ * the voice ball. A true vocal/beat split needs separated stems.
++ */
++class PanSpaceEngine {
++
++    /** Off passes audio through; every other mode needs [amount] above zero to be heard. */
++    var mode: PanSpaceMode = PanSpaceMode.OFF
++
++    /** How strong the effect is: 0 (still) to 1 (full swing). */
++    var amount: Float = 0f
++        set(value) {
++            field = if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
++        }
++
++    /** Turns per second of the main ball. */
++    var rateHz: Float = DEFAULT_RATE_HZ
++        set(value) {
++            field = if (value.isFinite()) value.coerceIn(MIN_RATE_HZ, MAX_RATE_HZ) else DEFAULT_RATE_HZ
++        }
++
++    /** Optional stereo room reverb around the orbiting sound (off by default). */
++    var reverbEnabled: Boolean = false
++        set(value) {
++            if (field && !value) reverb.reset()
++            field = value
++        }
++
++    /** How strong the optional room reverb is: 0 (silent) to 1 (2x default wash). */
++    var reverbAmount: Float = 0.5f
++        set(value) {
++            field = if (value.isFinite()) value.coerceIn(0f, 1f) else 0.5f
++        }
++
++    /** Stem-separation source for [PanSpaceMode.SIXTEEN_D]. */
++    var stemMode: PanSpaceStemMode = PanSpaceStemMode.OFF
++
++    /**
++     * How much the orbit speed may drift at random: 0 turns the drift off, 1 is the normal
++     * drift. Mostly for tests that need an exact speed.
++     */
++    internal var wanderScale = 1f
++
++    /** Position of the voice ball on its orbit, kept as a unit vector between blocks. */
++    private var phaseReal = 1.0
++    private var phaseImaginary = 0.0
++
++    /** Position of the rest ball, which starts on the opposite side. */
++    private var secondReal = -1.0
++    private var secondImaginary = 0.0
++
++    /** Position of the air/highs on their overhead arc (starts at ear level, rises over the crown). */
++    private var airReal = -1.0
++    private var airImaginary = 0.0
++    private var elevReal = 1.0
++    private var elevImaginary = 0.0
++
++    /** Overhead elevation shaping for the 16D high band (8 kHz boost + 3 kHz dip at zenith). */
++    private val overheadPeakLeft = Biquad()
++    private val overheadPeakRight = Biquad()
++    private val overheadDipLeft = Biquad()
++    private val overheadDipRight = Biquad()
++    private var overheadCounter = 0
++
++    /** Tonal-contrast filters to separate the 16D vocal orb from the music orb. */
++    private val vocalFocusLeft = Biquad()
++    private val vocalFocusRight = Biquad()
++    private val musicDipLeft = Biquad()
++    private val musicDipRight = Biquad()
++
++    /** Short decorrelated Haas delay lines for the 3-layer static Dome sphere. */
++    private var domeBufLeft = FloatArray(0)
++    private var domeBufRight = FloatArray(0)
++    private var domeIndex = 0
++    private var domeTapLeft = 0
++    private var domeTapRight = 0
++    private var domeLowTapLeft = 0
++    private var domeLowTapRight = 0
++
++    /** Slow random speed drift of the orbit, kept between blocks. */
++    private var spin = 1f
++    private var spinGoal = 1f
++    private var wanderCounter = 0
++    private val random = Random(System.nanoTime())
++
++    private var smoothedLeft = 1f
++    private var smoothedRight = 1f
++    private var smoothingStarted = false
++
++    /** Phase-matched 4th-order splits, one pair of channels per cut frequency. */
++    private val bassLeft = BandSplit()
++    private val bassRight = BandSplit()
++    private val lowLeft = BandSplit()
++    private val lowRight = BandSplit()
++    private val voiceLeft = BandSplit()
++    private val voiceRight = BandSplit()
++    private val airLeft = BandSplit()
++    private val airRight = BandSplit()
++
++    /** One spatialiser for each ball, so each ball keeps its own ear cues. */
++    internal val voiceSpatializer = SpatialVoice()
++    internal val restSpatializer = SpatialVoice()
++    internal val airSpatializer = SpatialVoice()
++
++    /** The shared room tail, fed by the moved sound. */
++    private val reverb = Reverb()
++
++    private var preparedRate = 0
++
++    /** True when the current settings can change the sound. */
++    fun isAudible(): Boolean = mode != PanSpaceMode.OFF && amount > 0f
++
++    fun reset() {
++        phaseReal = 1.0
++        phaseImaginary = 0.0
++        secondReal = -1.0
++        secondImaginary = 0.0
++        airReal = -1.0
++        airImaginary = 0.0
++        elevReal = 1.0
++        elevImaginary = 0.0
++        overheadPeakLeft.reset()
++        overheadPeakRight.reset()
++        overheadDipLeft.reset()
++        overheadDipRight.reset()
++        overheadCounter = 0
++        vocalFocusLeft.reset()
++        vocalFocusRight.reset()
++        musicDipLeft.reset()
++        musicDipRight.reset()
++        if (domeBufLeft.isNotEmpty()) {
++            domeBufLeft.fill(0f)
++            domeBufRight.fill(0f)
++        }
++        domeIndex = 0
++        smoothedLeft = 1f
++        smoothedRight = 1f
++        smoothingStarted = false
++        bassLeft.reset()
++        bassRight.reset()
++        lowLeft.reset()
++        lowRight.reset()
++        voiceLeft.reset()
++        voiceRight.reset()
++        airLeft.reset()
++        airRight.reset()
++        voiceSpatializer.reset()
++        restSpatializer.reset()
++        airSpatializer.reset()
++        reverb.reset()
++        spin = 1f
++        spinGoal = 1f
++        wanderCounter = 0
++    }
++
++    /** Processes [frames] interleaved stereo frames of [pcm] in place. */
++    fun process(pcm: ShortArray, frames: Int, sampleRate: Int) {
++        if (frames <= 0 || pcm.size < frames * 2) return
++        val depth = amount
++        if (mode == PanSpaceMode.OFF || depth <= 0f || sampleRate <= 0) {
++            if (smoothingStarted) reset()
++            return
++        }
++        prepare(sampleRate)
++        when (mode) {
++            PanSpaceMode.CENTRE -> centre(pcm, frames, sampleRate, depth)
++            PanSpaceMode.EIGHT_D -> eightD(pcm, frames, sampleRate, depth)
++            PanSpaceMode.SIXTEEN_D -> sixteenD(pcm, frames, sampleRate, depth)
++            PanSpaceMode.DOME -> dome(pcm, frames, sampleRate, depth)
++            PanSpaceMode.OFF -> Unit
++        }
++    }
++
++    /** Builds the filters, the voices and the room for [sampleRate]. */
++    private fun prepare(sampleRate: Int) {
++        if (preparedRate == sampleRate) return
++        preparedRate = sampleRate
++        bassLeft.design(sampleRate, BASS_LOCK_HZ)
++        bassRight.design(sampleRate, BASS_LOCK_HZ)
++        lowLeft.design(sampleRate, VOICE_LOW_HZ)
++        lowRight.design(sampleRate, VOICE_LOW_HZ)
++        voiceLeft.design(sampleRate, VOICE_HIGH_HZ)
++        voiceRight.design(sampleRate, VOICE_HIGH_HZ)
++        airLeft.design(sampleRate, AIR_SPLIT_HZ)
++        airRight.design(sampleRate, AIR_SPLIT_HZ)
++        voiceSpatializer.prepare(sampleRate)
++        restSpatializer.prepare(sampleRate)
++        airSpatializer.prepare(sampleRate)
++        reverb.prepare(sampleRate)
++        vocalFocusLeft.setPeaking(sampleRate, VOCAL_FOCUS_HZ, VOCAL_FOCUS_Q, VOCAL_FOCUS_DB)
++        vocalFocusRight.copyCoefficientsFrom(vocalFocusLeft)
++        musicDipLeft.setPeaking(sampleRate, VOCAL_FOCUS_HZ, VOCAL_FOCUS_Q, MUSIC_DIP_DB)
++        musicDipRight.copyCoefficientsFrom(musicDipLeft)
++        domeTapLeft = ((DOME_TAP_L_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1)
++        domeTapRight = ((DOME_TAP_R_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1)
++        domeLowTapLeft = ((DOME_LOW_TAP_L_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1)
++        domeLowTapRight = ((DOME_LOW_TAP_R_MS * 0.001) * sampleRate).toInt().coerceAtLeast(1)
++        val domeSize = maxOf(domeTapLeft, domeTapRight, domeLowTapLeft, domeLowTapRight) + 2
++        if (domeBufLeft.size != domeSize) {
++            domeBufLeft = FloatArray(domeSize)
++            domeBufRight = FloatArray(domeSize)
++        }
++        reset()
++    }
++
++    /** A slow random drift of the orbit speed, so a turn never repeats the last one. */
++    private fun spinFactor(frames: Int): Float {
++        if (wanderScale <= 0f) return 1f
++        wanderCounter += frames
++        val period = (preparedRate * WANDER_SECONDS).toInt()
++        if (period > 0 && wanderCounter >= period) {
++            wanderCounter = 0
++            spinGoal = 1f + (random.nextFloat() * 2f - 1f) * RATE_WANDER * wanderScale
++        }
++        spin += (spinGoal - spin) * WANDER_GLIDE
++        return spin
++    }
++
++    /** Vocal/mid stays locked at the centre; the sides orbit 360° counter-clockwise. */
++    private fun centre(pcm: ShortArray, frames: Int, sampleRate: Int, depth: Float) {
++        val angleStep = 2.0 * PI * rateHz * spinFactor(frames) / sampleRate
++        val stepCos = cos(angleStep)
++        val stepSin = sin(angleStep)
++        reverb.setPreDelayMs(sampleRate, GAP_MS_8D)
++
++        var index = 0
++        repeat(frames) {
++            val nextReal = phaseReal * stepCos - phaseImaginary * stepSin
++            phaseImaginary = phaseReal * stepSin + phaseImaginary * stepCos
++            phaseReal = nextReal
++
++            val left = pcm[index] / PCM_SCALE
++            val right = pcm[index + 1] / PCM_SCALE
++            val mid = (left + right) * 0.5f
++            val side = (left - right) * 0.5f
++            // Keep the vocal anchored and clear; boost the side channel so the orbiting
++            // instruments stand out clearly from Off without dimming the vocal like 8D.
++            val focusedMid = mid * (1f + CENTRE_MID_LIFT * depth)
++            val boostedSide = side * (1f + CENTRE_SIDE_BOOST * depth)
++
++            val lateral = phaseReal.toFloat()
++            val frontBack = phaseImaginary.toFloat()
++            voiceSpatializer.process(boostedSide, -boostedSide, lateral, frontBack, depth)
++            val wetLeft: Float
++            val wetRight: Float
++            if (reverbEnabled) {
++                val wet = CENTRE_WET * depth * (reverbAmount * 2f)
++                reverb.process(voiceSpatializer.outLeft * wet, voiceSpatializer.outRight * wet)
++                wetLeft = reverb.wetLeft
++                wetRight = reverb.wetRight
++            } else {
++                wetLeft = 0f
++                wetRight = 0f
++            }
++
++            pcm[index] = toPcm16(focusedMid + voiceSpatializer.outLeft + wetLeft)
++            pcm[index + 1] = toPcm16(focusedMid + voiceSpatializer.outRight + wetRight)
++            index += 2
++        }
++    }
++
++    /** Bass locked at centre; mix orbits counter-clockwise with pre-delay gap and back tail. */
++    private fun eightD(pcm: ShortArray, frames: Int, sampleRate: Int, depth: Float) {
++        reverb.setPreDelayMs(sampleRate, GAP_MS_8D)
++        val angleStep = 2.0 * PI * rateHz * spinFactor(frames) / sampleRate
++        val stepCos = cos(angleStep)
++        val stepSin = sin(angleStep)
++        var index = 0
++        repeat(frames) {
++            val nextReal = phaseReal * stepCos - phaseImaginary * stepSin
++            phaseImaginary = phaseReal * stepSin + phaseImaginary * stepCos
++            phaseReal = nextReal
++
++            val left = pcm[index] / PCM_SCALE
++            val right = pcm[index + 1] / PCM_SCALE
++            // The bass keeps its place in the centre; the body stays in stereo.
++            val lowBandLeft = bassLeft.lowPart(left)
++            val lowBandRight = bassRight.lowPart(right)
++            val bass = (lowBandLeft + lowBandRight) * 0.5f
++            val bodyLeft = bassLeft.highPart(left)
++            val bodyRight = bassRight.highPart(right)
++
++            voiceSpatializer.process(
++                bodyLeft,
++                bodyRight,
++                phaseReal.toFloat(),
++                phaseImaginary.toFloat(),
++                depth,
++            )
++
++            val dryLeft = voiceSpatializer.outLeft
++            val dryRight = voiceSpatializer.outRight
++            val wetLeft: Float
++            val wetRight: Float
++            if (reverbEnabled) {
++                val wet = roomWetGain(phaseImaginary.toFloat()) * depth * (reverbAmount * 2f)
++                reverb.process((dryLeft + bass) * wet, (dryRight + bass) * wet)
++                wetLeft = reverb.wetLeft
++                wetRight = reverb.wetRight
++            } else {
++                wetLeft = 0f
++                wetRight = 0f
++            }
++
++            pcm[index] = toPcm16(dryLeft + bass + wetLeft)
++            pcm[index + 1] = toPcm16(dryRight + bass + wetRight)
++            index += 2
++        }
++    }
++
++    /**
++     * 16D mode: bass locked at centre; vocal orbits clockwise on the outer ring AND arcs
++     * overhead above the head with elevation EQ; low-mid (inner) and highs (middle) orbit
++     * anti-clockwise together, backed by a wider pre-delay gap and stereo room halo.
++     */
++    private fun sixteenD(pcm: ShortArray, frames: Int, sampleRate: Int, depth: Float) {
++        reverb.setPreDelayMs(sampleRate, GAP_MS_16D)
++        val spinNow = spinFactor(frames)
++        // Negative angle = clockwise (top-down view); positive angle = anti-clockwise.
++        val stepVocalCw = -2.0 * PI * rateHz * SIXTEEN_D_RATE_RATIO * spinNow / sampleRate
++        val stepMusicCcw = 2.0 * PI * rateHz * MUSIC_RING_RATIO * spinNow / sampleRate
++        val stepOverhead = 2.0 * PI * rateHz * OVERHEAD_RATE_RATIO * spinNow / sampleRate
++        val cosV = cos(stepVocalCw)
++        val sinV = sin(stepVocalCw)
++        val cosM = cos(stepMusicCcw)
++        val sinM = sin(stepMusicCcw)
++        val cosO = cos(stepOverhead)
++        val sinO = sin(stepOverhead)
++
++        var index = 0
++        repeat(frames) {
++            var next = phaseReal * cosV - phaseImaginary * sinV
++            phaseImaginary = phaseReal * sinV + phaseImaginary * cosV
++            phaseReal = next
++            next = secondReal * cosM - secondImaginary * sinM
++            secondImaginary = secondReal * sinM + secondImaginary * cosM
++            secondReal = next
++            airReal = secondReal
++            airImaginary = secondImaginary
++            next = elevReal * cosO - elevImaginary * sinO
++            elevImaginary = elevReal * sinO + elevImaginary * cosO
++            elevReal = next
++
++            val left = pcm[index] / PCM_SCALE
++            val right = pcm[index + 1] / PCM_SCALE
++            val lowBandLeft = bassLeft.lowPart(left)
++            val lowBandRight = bassRight.lowPart(right)
++            val bass = (lowBandLeft + lowBandRight) * 0.5f
++            val bodyLeft = bassLeft.highPart(left)
++            val bodyRight = bassRight.highPart(right)
++
++            // 220 Hz: low-mid (inner ring, CCW), above goes to vocal/highs split.
++            val lowMidLeft = lowLeft.lowPart(bodyLeft)
++            val lowMidRight = lowRight.lowPart(bodyRight)
++            val upperLeft = lowLeft.highPart(bodyLeft)
++            val upperRight = lowRight.highPart(bodyRight)
++            // 4200 Hz: vocal (outer ring, CW) and highs (middle ring, CCW).
++            val voiceLeftBand = voiceLeft.lowPart(upperLeft)
++            val voiceRightBand = voiceRight.lowPart(upperRight)
++            val highsLeft = voiceLeft.highPart(upperLeft)
++            val highsRight = voiceRight.highPart(upperRight)
++
++            // Split vocal vs music side when FAST_MID (or DEMUCS fallback) is active.
++            val useFastMid = stemMode == PanSpaceStemMode.FAST_MID || stemMode == PanSpaceStemMode.DEMUCS
++            val vMid = (voiceLeftBand + voiceRightBand) * 0.5f
++            val vSide = (voiceLeftBand - voiceRightBand) * 0.5f
++            val orbVocalL = if (useFastMid) vMid * FAST_MID_VOCAL_GAIN else voiceLeftBand
++            val orbVocalR = if (useFastMid) vMid * FAST_MID_VOCAL_GAIN else voiceRightBand
++            val sideRestL = if (useFastMid) vSide * FAST_MID_SIDE_GAIN else 0f
++            val sideRestR = if (useFastMid) -vSide * FAST_MID_SIDE_GAIN else 0f
++
++            // Outer ring + overhead arc: Vocal orbits clockwise AND rises above the head.
++            val elevation = ((elevImaginary.toFloat() + 1f) * 0.5f).coerceIn(0f, 1f)
++            val vocalLateral = phaseReal.toFloat() * (1f - OVERHEAD_ZENITH_NARROW * elevation * depth)
++            if (overheadCounter <= 0) {
++                val peakDb = OVERHEAD_PEAK_DB * elevation * depth
++                val dipDb = OVERHEAD_DIP_DB * elevation * depth
++                overheadPeakLeft.setPeaking(sampleRate, OVERHEAD_PEAK_HZ, OVERHEAD_PEAK_Q, peakDb)
++                overheadDipLeft.setPeaking(sampleRate, OVERHEAD_DIP_HZ, OVERHEAD_DIP_Q, dipDb)
++                overheadPeakRight.copyCoefficientsFrom(overheadPeakLeft)
++                overheadDipRight.copyCoefficientsFrom(overheadDipLeft)
++                overheadCounter = OVERHEAD_UPDATE_FRAMES
++            }
++            overheadCounter--
++            val focusedVocalL = vocalFocusLeft.process(orbVocalL)
++            val focusedVocalR = vocalFocusRight.process(orbVocalR)
++            val liftedVoiceLeft = overheadDipLeft.process(overheadPeakLeft.process(focusedVocalL))
++            val liftedVoiceRight = overheadDipRight.process(overheadPeakRight.process(focusedVocalR))
++            voiceSpatializer.process(
++                liftedVoiceLeft,
++                liftedVoiceRight,
++                vocalLateral,
++                phaseImaginary.toFloat(),
++                depth * VOCAL_DEPTH_SCALE,
++            )
++            val overheadGain = 1f + OVERHEAD_LIFT * elevation * depth
++
++            // Inner ring: Low-mid (anti-clockwise, gently dipped for contrast).
++            val dippedRestL = musicDipLeft.process(lowMidLeft)
++            val dippedRestR = musicDipRight.process(lowMidRight)
++            restSpatializer.process(
++                dippedRestL,
++                dippedRestR,
++                secondReal.toFloat(),
++                secondImaginary.toFloat(),
++                depth * LOW_DEPTH_SCALE,
++            )
++            // Middle ring: Highs + boosted extracted stereo sides orbit anti-clockwise together.
++            airSpatializer.process(
++                highsLeft + musicDipLeft.process(sideRestL),
++                highsRight + musicDipRight.process(sideRestR),
++                airReal.toFloat(),
++                airImaginary.toFloat(),
++                depth * HIGH_DEPTH_SCALE,
++            )
++
++            val dryLeft = voiceSpatializer.outLeft * overheadGain +
++                restSpatializer.outLeft +
++                airSpatializer.outLeft
++            val dryRight = voiceSpatializer.outRight * overheadGain +
++                restSpatializer.outRight +
++                airSpatializer.outRight
++            val wetLeft: Float
++            val wetRight: Float
++            if (reverbEnabled) {
++                val wet = roomWetGain(phaseImaginary.toFloat()) * depth * SIXTEEN_D_WET_BOOST * (reverbAmount * 2f)
++                reverb.process((dryLeft + bass) * wet, (dryRight + bass) * wet)
++                wetLeft = reverb.wetLeft
++                wetRight = reverb.wetRight
++            } else {
++                wetLeft = 0f
++                wetRight = 0f
++            }
++
++            pcm[index] = toPcm16(dryLeft + bass + wetLeft)
++            pcm[index + 1] = toPcm16(dryRight + bass + wetRight)
++            index += 2
++        }
++    }
++
++    /**
++     * Processes pre-split Demucs stems for 16D mode (writes result into [vocalPcm]).
++     * [vocalPcm] orbits clockwise and arcs overhead; [restPcm] anchors bass (<150 Hz)
++     * at the centre and orbits the remainder anti-clockwise.
++     */
++    fun processStems(vocalPcm: ShortArray, restPcm: ShortArray, frames: Int, sampleRate: Int) {
++        if (frames <= 0 || vocalPcm.size < frames * 2 || restPcm.size < frames * 2) return
++        val depth = amount
++        if (depth <= 0f || sampleRate <= 0) return
++        prepare(sampleRate)
++        reverb.setPreDelayMs(sampleRate, GAP_MS_16D)
++        val spinNow = spinFactor(frames)
++        val stepVocalCw = -2.0 * PI * rateHz * SIXTEEN_D_RATE_RATIO * spinNow / sampleRate
++        val stepMusicCcw = 2.0 * PI * rateHz * MUSIC_RING_RATIO * spinNow / sampleRate
++        val stepOverhead = 2.0 * PI * rateHz * OVERHEAD_RATE_RATIO * spinNow / sampleRate
++        val cosV = cos(stepVocalCw); val sinV = sin(stepVocalCw)
++        val cosM = cos(stepMusicCcw); val sinM = sin(stepMusicCcw)
++        val cosO = cos(stepOverhead); val sinO = sin(stepOverhead)
++        var index = 0
++        repeat(frames) {
++            var next = phaseReal * cosV - phaseImaginary * sinV
++            phaseImaginary = phaseReal * sinV + phaseImaginary * cosV
++            phaseReal = next
++            next = secondReal * cosM - secondImaginary * sinM
++            secondImaginary = secondReal * sinM + secondImaginary * cosM
++            secondReal = next
++            next = elevReal * cosO - elevImaginary * sinO
++            elevImaginary = elevReal * sinO + elevImaginary * cosO
++            elevReal = next
++
++            val vL = vocalPcm[index] / PCM_SCALE
++            val vR = vocalPcm[index + 1] / PCM_SCALE
++            val rL = restPcm[index] / PCM_SCALE
++            val rR = restPcm[index + 1] / PCM_SCALE
++            val bass = (bassLeft.lowPart(rL) + bassRight.lowPart(rR)) * 0.5f
++            val restBodyL = musicDipLeft.process(bassLeft.highPart(rL))
++            val restBodyR = musicDipRight.process(bassRight.highPart(rR))
++
++            val elevation = ((elevImaginary.toFloat() + 1f) * 0.5f).coerceIn(0f, 1f)
++            val vocalLateral = phaseReal.toFloat() * (1f - OVERHEAD_ZENITH_NARROW * elevation * depth)
++            if (overheadCounter <= 0) {
++                overheadPeakLeft.setPeaking(sampleRate, OVERHEAD_PEAK_HZ, OVERHEAD_PEAK_Q, OVERHEAD_PEAK_DB * elevation * depth)
++                overheadDipLeft.setPeaking(sampleRate, OVERHEAD_DIP_HZ, OVERHEAD_DIP_Q, OVERHEAD_DIP_DB * elevation * depth)
++                overheadPeakRight.copyCoefficientsFrom(overheadPeakLeft)
++                overheadDipRight.copyCoefficientsFrom(overheadDipLeft)
++                overheadCounter = OVERHEAD_UPDATE_FRAMES
++            }
++            overheadCounter--
++            val liftedVL = overheadDipLeft.process(overheadPeakLeft.process(vocalFocusLeft.process(vL)))
++            val liftedVR = overheadDipRight.process(overheadPeakRight.process(vocalFocusRight.process(vR)))
++            voiceSpatializer.process(liftedVL, liftedVR, vocalLateral, phaseImaginary.toFloat(), depth * VOCAL_DEPTH_SCALE)
++            restSpatializer.process(restBodyL, restBodyR, secondReal.toFloat(), secondImaginary.toFloat(), depth * LOW_DEPTH_SCALE)
++            val overheadGain = 1f + OVERHEAD_LIFT * elevation * depth
++            val dryLeft = voiceSpatializer.outLeft * overheadGain + restSpatializer.outLeft
++            val dryRight = voiceSpatializer.outRight * overheadGain + restSpatializer.outRight
++            val wetLeft: Float
++            val wetRight: Float
++            if (reverbEnabled) {
++                val wet = roomWetGain(phaseImaginary.toFloat()) * depth * SIXTEEN_D_WET_BOOST * (reverbAmount * 2f)
++                reverb.process((dryLeft + bass) * wet, (dryRight + bass) * wet)
++                wetLeft = reverb.wetLeft
++                wetRight = reverb.wetRight
++            } else {
++                wetLeft = 0f
++                wetRight = 0f
++            }
++            vocalPcm[index] = toPcm16(dryLeft + bass + wetLeft)
++            vocalPcm[index + 1] = toPcm16(dryRight + bass + wetRight)
++            index += 2
++        }
++    }
++
++    /**
++     * 3-layer frequency-separated Dome sphere with an extra-wide Equator.
++     * Bass (<150 Hz) stays mono at the centre; lower hemisphere (150-220 Hz) uses longer
++     * shoulder-bounce Haas taps; Equator (220 Hz-4.2 kHz) is widened aggressively out
++     * past the ears; upper hemisphere (>4.2 kHz) lifts overhead with static elevation EQ.
++     */
++    private fun dome(pcm: ShortArray, frames: Int, sampleRate: Int, depth: Float) {
++        reverb.setPreDelayMs(sampleRate, GAP_MS_16D)
++        overheadPeakLeft.setPeaking(sampleRate, OVERHEAD_PEAK_HZ, OVERHEAD_PEAK_Q, DOME_OVERHEAD_PEAK_DB * depth)
++        overheadDipLeft.setPeaking(sampleRate, OVERHEAD_DIP_HZ, OVERHEAD_DIP_Q, DOME_OVERHEAD_DIP_DB * depth)
++        overheadPeakRight.copyCoefficientsFrom(overheadPeakLeft)
++        overheadDipRight.copyCoefficientsFrom(overheadDipLeft)
++        val bufSize = domeBufLeft.size
++        val lowSideGain = 1f + DOME_SIDE_WIDEN * depth
++        val eqSideGain = 1f + DOME_EQUATOR_SIDE_WIDEN * depth
++        val eqMidScale = 1f - (1f - DOME_EQUATOR_MID_SCALE) * depth
++        val ringMix = DOME_RING_MIX * depth
++        val overheadGain = 1f + DOME_OVERHEAD_LIFT * depth
++
++        var index = 0
++        repeat(frames) {
++            val left = pcm[index] / PCM_SCALE
++            val right = pcm[index + 1] / PCM_SCALE
++            val bass = (bassLeft.lowPart(left) + bassRight.lowPart(right)) * 0.5f
++            val bodyLeft = bassLeft.highPart(left)
++            val bodyRight = bassRight.highPart(right)
++
++            // Split into lower (<220 Hz), extra-wide equator (220-4.2 kHz), upper (>4.2 kHz).
++            val lowerLeft = lowLeft.lowPart(bodyLeft)
++            val lowerRight = lowRight.lowPart(bodyRight)
++            val upperBodyLeft = lowLeft.highPart(bodyLeft)
++            val upperBodyRight = lowRight.highPart(bodyRight)
++            val earLeft = voiceLeft.lowPart(upperBodyLeft)
++            val earRight = voiceRight.lowPart(upperBodyRight)
++            val canopyLeft = voiceLeft.highPart(upperBodyLeft)
++            val canopyRight = voiceRight.highPart(upperBodyRight)
++
++            // Extra-wide equator + lower hemisphere shoulder bounce.
++            val earMid = (earLeft + earRight) * 0.5f * eqMidScale
++            val earSide = (earLeft - earRight) * 0.5f * eqSideGain
++            val wideLeft = earMid + earSide
++            val wideRight = earMid - earSide
++            val lowerMid = (lowerLeft + lowerRight) * 0.5f
++            val lowerSide = (lowerLeft - lowerRight) * 0.5f * lowSideGain
++            val tapReadL = (domeIndex - domeTapLeft + bufSize) % bufSize
++            val tapReadR = (domeIndex - domeTapRight + bufSize) % bufSize
++            val lowReadL = (domeIndex - domeLowTapLeft + bufSize) % bufSize
++            val lowReadR = (domeIndex - domeLowTapRight + bufSize) % bufSize
++            val ringLeft = domeBufRight[tapReadL] * ringMix + domeBufRight[lowReadL] * DOME_LOWER_MIX * depth
++            val ringRight = domeBufLeft[tapReadR] * ringMix + domeBufLeft[lowReadR] * DOME_LOWER_MIX * depth
++            domeBufLeft[domeIndex] = wideLeft + lowerMid + lowerSide
++            domeBufRight[domeIndex] = wideRight + lowerMid - lowerSide
++            domeIndex = (domeIndex + 1) % bufSize
++            val domeEarLeft = wideLeft + lowerMid + lowerSide + ringLeft
++            val domeEarRight = wideRight + lowerMid - lowerSide + ringRight
++
++            // Upper hemisphere: lift highs overhead.
++            val upLeft = overheadDipLeft.process(overheadPeakLeft.process(canopyLeft)) * overheadGain
++            val upRight = overheadDipRight.process(overheadPeakRight.process(canopyRight)) * overheadGain
++            val canopyMid = (upLeft + upRight) * 0.5f
++            val canopySide = (upLeft - upRight) * 0.5f * lowSideGain
++            val dryLeft = domeEarLeft + canopyMid + canopySide
++            val dryRight = domeEarRight + canopyMid - canopySide
++
++            val wetLeft: Float
++            val wetRight: Float
++            if (reverbEnabled) {
++                val wet = ROOM_WET_BACK * depth * DOME_WET_BOOST * (reverbAmount * 2f)
++                reverb.process((dryLeft + bass) * wet, (dryRight + bass) * wet)
++                wetLeft = reverb.wetLeft
++                wetRight = reverb.wetRight
++            } else {
++                wetLeft = 0f
++                wetRight = 0f
++            }
++
++            val solidBass = bass * (1f + (DOME_BASS_GAIN - 1f) * depth)
++            pcm[index] = toPcm16(dryLeft + solidBass + wetLeft)
++            pcm[index + 1] = toPcm16(dryRight + solidBass + wetRight)
++            index += 2
++        }
++    }
++
++    /** Room level between the face (+1) and behind the head (-1). */
++    private fun roomWetGain(frontBack: Float): Float =
++        ROOM_WET_FRONT + (ROOM_WET_BACK - ROOM_WET_FRONT) * (1f - frontBack) * 0.5f
++
++    /** Softens peaks above 0.9 so a wide swing cannot hard-clip. */
++    private fun softClip(x: Float): Float {
++        val threshold = 0.9f
++        return when {
++            x > threshold -> threshold + (1 - threshold) * tanh((x - threshold) / (1 - threshold))
++            x < -threshold -> -(threshold + (1 - threshold) * tanh((-x - threshold) / (1 - threshold)))
++            else -> x
++        }
++    }
++
++    private fun toPcm16(sample: Float): Short =
++        (softClip(sample) * PCM_SCALE).coerceIn(-32768f, 32767f).toInt().toShort()
++
++    /**
++     * One source on its orbit: the stereo rotation, the ear delay, the head shadow, the
++     * outer-ear filters, the front lift and the front crossfeed. Everything scales with
++     * [process]'s depth value, so a low amount blends back to the plain track.
++     */
++    internal class SpatialVoice {
++        private var sampleRate = 0
++        private var maxDelaySamples = 0f
++        private var nearAlpha = 0f
++        private var farAlpha = 0f
++
++        /** Past samples of each ear, for the ear delay. */
++        private var bufferLeft = FloatArray(0)
++        private var bufferRight = FloatArray(0)
++        private var mask = 0
++        private var index = 0
++
++        /** Far-ear low-pass states, one per ear. */
++        private var shadowLeft = 0f
++        private var shadowRight = 0f
++
++        /** Outer-ear shaping: presence, notch and air, one set per ear. */
++        private val presenceLeft = Biquad()
++        private val presenceRight = Biquad()
++        private val notchLeft = Biquad()
++        private val notchRight = Biquad()
++        private val airLeft = Biquad()
++        private val airRight = Biquad()
++        private var pinnaCounter = 0
++
++        /** Dry result of the last [process] call. */
++        var outLeft = 0f
++            private set
++        var outRight = 0f
++            private set
++
++        /** Where the last call put this ball: side -1..1, and front +1..-1 back. */
++        var lastLateral = 0f
++            private set
++        var lastFrontBack = 0f
++            private set
++
++        fun prepare(sampleRate: Int) {
++            this.sampleRate = sampleRate
++            val rate = sampleRate.toDouble()
++            maxDelaySamples = (MAX_DELAY_SECONDS * rate).toFloat()
++            val nearHz = min(SHADOW_NEAR_HZ, rate * 0.45)
++            nearAlpha = (1.0 - exp(-2.0 * PI * nearHz / rate)).toFloat()
++            farAlpha = (1.0 - exp(-2.0 * PI * SHADOW_FAR_HZ / rate)).toFloat()
++            var size = MIN_HISTORY
++            val needed = maxDelaySamples.toInt() + 2
++            while (size < needed) size = size shl 1
++            if (bufferLeft.size != size) {
++                bufferLeft = FloatArray(size)
++                bufferRight = FloatArray(size)
++            }
++            mask = size - 1
++            reset()
++        }
++
++        fun reset() {
++            shadowLeft = 0f
++            shadowRight = 0f
++            index = 0
++            pinnaCounter = 0
++            presenceLeft.reset()
++            presenceRight.reset()
++            notchLeft.reset()
++            notchRight.reset()
++            airLeft.reset()
++            airRight.reset()
++            if (bufferLeft.isNotEmpty()) {
++                bufferLeft.fill(0f)
++                bufferRight.fill(0f)
++            }
++            outLeft = 0f
++            outRight = 0f
++            lastLateral = 0f
++            lastFrontBack = 0f
++        }
++
++        /** Ear delay in samples at full [depth], for tests and tuning. */
++        fun delaySamples(depth: Float): Float = maxDelaySamples * depth
++
++        /**
++         * Moves one stereo pair to the place of the ball and writes the result to
++         * [outLeft] and [outRight].
++         */
++        fun process(
++            inLeft: Float,
++            inRight: Float,
++            lateral: Float,
++            frontBack: Float,
++            depth: Float,
++        ) {
++            lastLateral = lateral
++            lastFrontBack = frontBack
++            if (sampleRate <= 0) {
++                outLeft = inLeft
++                outRight = inRight
++                return
++            }
++
++            // Keep the two channels apart: only the side is scaled, never summed away.
++            val mid = (inLeft + inRight) * 0.5f
++            val side = (inLeft - inRight) * 0.5f
++            val leftGain = 1f + depth * (equalPowerLeft(lateral) - 1f)
++            val rightGain = 1f + depth * (equalPowerRight(lateral) - 1f)
++            val width = 1f - depth * WIDTH_NARROW * abs(lateral)
++            val pannedLeft = (mid + side * width) * leftGain
++            val pannedRight = (mid - side * width) * rightGain
++
++            bufferLeft[index] = pannedLeft
++            bufferRight[index] = pannedRight
++
++            val delay = maxDelaySamples * depth
++            val delayedLeft = readHistory(bufferLeft, (lateral + 1f) * 0.5f * delay)
++            val delayedRight = readHistory(bufferRight, (1f - lateral) * 0.5f * delay)
++
++            // The near ear keeps the full range, the far ear gets darker.
++            // Open both ears on the front pass so transients stay crisp and forward.
++            val frontOpen = if (frontBack > 0f) frontBack * 0.5f else 0f
++            val nearLeft = ((1f - lateral) * 0.5f + frontOpen).coerceIn(0f, 1f)
++            val nearRight = ((1f + lateral) * 0.5f + frontOpen).coerceIn(0f, 1f)
++            val nearMixLeft = farAlpha + (nearAlpha - farAlpha) * nearLeft
++            val nearMixRight = farAlpha + (nearAlpha - farAlpha) * nearRight
++            val alphaLeft = 1f + depth * (nearMixLeft - 1f)
++            val alphaRight = 1f + depth * (nearMixRight - 1f)
++            shadowLeft += alphaLeft * (delayedLeft - shadowLeft)
++            shadowRight += alphaRight * (delayedRight - shadowRight)
++
++            // The outer ear adds a front/back cue. The filters update in small steps, so the
++            // change is smooth and costs little.
++            if (pinnaCounter <= 0) {
++                designPinna(frontBack, depth)
++                pinnaCounter = PINNA_UPDATE_FRAMES
++            }
++            pinnaCounter--
++            val shapedLeft = airLeft.process(notchLeft.process(presenceLeft.process(shadowLeft)))
++            val shapedRight = airRight.process(notchRight.process(presenceRight.process(shadowRight)))
++
++            // Ahead of the face the ball feels closer; behind the head it feels farther.
++            val proximity = 1f + depth * PROXIMITY_LIFT * frontBack
++            val crossfeed = if (frontBack > 0f) depth * FRONT_CROSSFEED * frontBack else 0f
++
++            index = (index + 1) and mask
++            outLeft = (shapedLeft + shapedRight * crossfeed) * proximity
++            outRight = (shapedRight + shapedLeft * crossfeed) * proximity
++        }
++
++        /** Updates the outer-ear filters for a ball between front (+1) and back (-1). */
++        private fun designPinna(frontBack: Float, depth: Float) {
++            if (sampleRate <= 0) return
++            val presenceDb = (PRESENCE_BASE_DB + PRESENCE_SPAN_DB * frontBack) * depth
++            val notchDb = if (frontBack > 0f) NOTCH_DB * frontBack * depth else 0f
++            val airDb = if (frontBack >= 0f) {
++                AIR_FRONT_DB * frontBack * depth
++            } else {
++                AIR_BACK_DB * frontBack * depth
++            }
++            presenceLeft.setPeaking(sampleRate, PRESENCE_HZ, PRESENCE_Q, presenceDb)
++            notchLeft.setPeaking(sampleRate, NOTCH_HZ, NOTCH_Q, notchDb)
++            airLeft.setPeaking(sampleRate, AIR_HZ, AIR_Q, airDb)
++            presenceRight.copyCoefficientsFrom(presenceLeft)
++            notchRight.copyCoefficientsFrom(notchLeft)
++            airRight.copyCoefficientsFrom(airLeft)
++        }
++
++        /** Reads [delay] frames back, with a linear blend between two samples. */
++        private fun readHistory(buffer: FloatArray, delay: Float): Float {
++            if (buffer.isEmpty()) return 0f
++            val safe = delay.coerceIn(0f, (buffer.size - 2).toFloat())
++            val whole = safe.toInt()
++            val fraction = safe - whole
++            val first = buffer[(index - whole) and mask]
++            val second = buffer[(index - whole - 1) and mask]
++            return first + (second - first) * fraction
++        }
++
++        /** Constant-power gain for the left ear at lateral position -1 (left) to 1 (right). */
++        private fun equalPowerLeft(lateral: Float): Float {
++            val angle = (lateral + 1f) * QUARTER_PI
++            return cos(angle.toDouble()).toFloat() * SQRT_TWO
++        }
++
++        /** Constant-power gain for the right ear at lateral position -1 (left) to 1 (right). */
++        private fun equalPowerRight(lateral: Float): Float {
++            val angle = (lateral + 1f) * QUARTER_PI
++            return sin(angle.toDouble()).toFloat() * SQRT_TWO
++        }
++
++        private companion object {
++            private const val QUARTER_PI = (PI / 4.0).toFloat()
++            private val SQRT_TWO = sqrt(2.0).toFloat()
++            /** Longest ear delay: about the time sound needs to cross the head. */
++            const val MAX_DELAY_SECONDS = 0.00050
++            const val SHADOW_NEAR_HZ = 18_000.0
++            const val SHADOW_FAR_HZ = 1_800.0
++            /** Gentle make-up gain in front so the open front pass stays natural. */
++            const val PROXIMITY_LIFT = 0.08f
++            /** Light bleed to the other ear in front without collapsing stereo width. */
++            const val FRONT_CROSSFEED = 0.04f
++            /** How much the stereo image narrows at the sides (0 = never, 1 = mono). */
++            const val WIDTH_NARROW = 0.20f
++            /** Subtle outer-ear shaping so the front stays open and clean. */
++            const val PRESENCE_HZ = 3_200f
++            const val PRESENCE_Q = 1.2f
++            const val PRESENCE_BASE_DB = 0.0f
++            const val PRESENCE_SPAN_DB = 1.0f
++            const val NOTCH_HZ = 7_800f
++            const val NOTCH_Q = 3.2f
++            const val NOTCH_DB = 0.0f
++            const val AIR_HZ = 10_500f
++            const val AIR_Q = 0.9f
++            const val AIR_FRONT_DB = 0.5f
++            const val AIR_BACK_DB = 1.5f
++            /** Samples between outer-ear filter updates. */
++            const val PINNA_UPDATE_FRAMES = 32
++            const val MIN_HISTORY = 256
++        }
++    }
++
++    /**
++     * A 4th-order split whose two halves add up flat, with no phase dip at the cut.
++     *
++     * Two cascaded Butterworth sections make a 4th-order Linkwitz-Riley (LR4) response. The
++     * two halves of an LR4 are 6 dB down and in phase at the cut, so they add to a flat
++     * level. That is the rule for LR4. A polarity flip on the high half is the rule for a
++     * 2nd-order LR split, and here it would cancel the two halves into a deep notch at the
++     * cut frequency. So [highPart] keeps its polarity, and low + high is flat.
++     */
++    internal class BandSplit {
++        private val low = Crossover()
++        private val high = Crossover()
++
++        fun design(sampleRate: Int, hz: Double) {
++            low.design(sampleRate, hz, low = true)
++            high.design(sampleRate, hz, low = false)
++        }
++
++        fun lowPart(sample: Float): Float = low.process(sample)
++
++        /** High half, same polarity, so low + high is flat at the cut. */
++        fun highPart(sample: Float): Float = high.process(sample)
++
++        fun reset() {
++            low.reset()
++            high.reset()
++        }
++    }
++
++    /** Two Butterworth sections of the same kind, so the two halves have the same shape. */
++    internal class Crossover {
++        private val first = Biquad()
++        private val second = Biquad()
++
++        fun design(sampleRate: Int, hz: Double, low: Boolean) {
++            first.design(sampleRate, hz, low)
++            second.design(sampleRate, hz, low)
++        }
++
++        fun process(sample: Float): Float = second.process(first.process(sample))
++
++        fun reset() {
++            first.reset()
++            second.reset()
++        }
++    }
++
++    /** One second-order section, direct form II transposed. */
++    internal class Biquad {
++        private var b0 = 1f
++        private var b1 = 0f
++        private var b2 = 0f
++        private var a1 = 0f
++        private var a2 = 0f
++        private var s1 = 0f
++        private var s2 = 0f
++
++        fun design(sampleRate: Int, hz: Double, low: Boolean) {
++            val frequency = hz.coerceAtMost(sampleRate * 0.45)
++            val omega = 2.0 * PI * frequency / sampleRate
++            val sine = sin(omega)
++            val cosine = cos(omega)
++            val alpha = sine / (2.0 * BUTTERWORTH_Q)
++            val a0 = 1.0 + alpha
++            if (low) {
++                b0 = ((1.0 - cosine) * 0.5 / a0).toFloat()
++                b1 = ((1.0 - cosine) / a0).toFloat()
++                b2 = b0
++            } else {
++                b0 = ((1.0 + cosine) * 0.5 / a0).toFloat()
++                b1 = (-(1.0 + cosine) / a0).toFloat()
++                b2 = b0
++            }
++            a1 = (-2.0 * cosine / a0).toFloat()
++            a2 = ((1.0 - alpha) / a0).toFloat()
++            reset()
++        }
++
++        /** Sets a peaking filter without touching the samples already in the filter. */
++        fun setPeaking(sampleRate: Int, hz: Float, q: Float, gainDb: Float) {
++            val frequency = hz.coerceAtMost(sampleRate * 0.45f)
++            val amplitude = 10.0.pow(gainDb / 40.0)
++            val omega = 2.0 * PI * frequency / sampleRate
++            val alpha = sin(omega) / (2.0 * q)
++            val cosine = cos(omega)
++            val a0 = 1.0 + alpha / amplitude
++            b0 = ((1.0 + alpha * amplitude) / a0).toFloat()
++            b1 = (-2.0 * cosine / a0).toFloat()
++            b2 = ((1.0 - alpha * amplitude) / a0).toFloat()
++            a1 = (-2.0 * cosine / a0).toFloat()
++            a2 = ((1.0 - alpha / amplitude) / a0).toFloat()
++        }
++
++        /** Copies the shape of [other] and keeps this filter's own samples. */
++        fun copyCoefficientsFrom(other: Biquad) {
++            b0 = other.b0
++            b1 = other.b1
++            b2 = other.b2
++            a1 = other.a1
++            a2 = other.a2
++        }
++
++        fun process(sample: Float): Float {
++            val out = b0 * sample + s1
++            s1 = b1 * sample - a1 * out + s2
++            s2 = b2 * sample - a2 * out
++            return out
++        }
++
++        fun reset() {
++            s1 = 0f
++            s2 = 0f
++        }
++
++        private companion object {
++            const val BUTTERWORTH_Q = 0.7071067811865476
++        }
++    }
++
++    /**
++     * A small stereo Schroeder reverb: four damped combs and two all-passes per ear, with
++     * delay lengths from 23 ms to 47 ms, so the tail sounds like a room and not like a comb.
++     */
++    private class Reverb {
++        private val combLeft = Array(COMB_MS_LEFT.size) { Comb() }
++        private val combRight = Array(COMB_MS_RIGHT.size) { Comb() }
++        private val allpassLeft = Array(ALLPASS_MS_LEFT.size) { Allpass() }
++        private val allpassRight = Array(ALLPASS_MS_RIGHT.size) { Allpass() }
++        private var preDelayLeft = FloatArray(0)
++        private var preDelayRight = FloatArray(0)
++        private var preDelayIndex = 0
++        private var preDelaySamples = 0
++
++        var wetLeft = 0f
++            private set
++        var wetRight = 0f
++            private set
++
++        fun prepare(sampleRate: Int) {
++            val damping = exp(-2.0 * PI * DAMP_HZ / sampleRate).toFloat()
++            COMB_MS_LEFT.forEachIndexed { i, ms -> combLeft[i].prepare(sampleRate, ms, damping) }
++            COMB_MS_RIGHT.forEachIndexed { i, ms -> combRight[i].prepare(sampleRate, ms, damping) }
++            ALLPASS_MS_LEFT.forEachIndexed { i, ms -> allpassLeft[i].prepare(sampleRate, ms) }
++            ALLPASS_MS_RIGHT.forEachIndexed { i, ms -> allpassRight[i].prepare(sampleRate, ms) }
++            val maxPreDelay = ((MAX_PRE_DELAY_MS * 0.001f) * sampleRate).toInt().coerceAtLeast(1)
++            preDelayLeft = FloatArray(maxPreDelay + 1)
++            preDelayRight = FloatArray(maxPreDelay + 1)
++            reset()
++        }
++
++        fun setPreDelayMs(sampleRate: Int, ms: Float) {
++            if (preDelayLeft.isEmpty()) return
++            preDelaySamples = ((ms * 0.001f) * sampleRate).toInt().coerceIn(0, preDelayLeft.size - 1)
++        }
++
++        fun reset() {
++            combLeft.forEach { it.reset() }
++            combRight.forEach { it.reset() }
++            allpassLeft.forEach { it.reset() }
++            allpassRight.forEach { it.reset() }
++            if (preDelayLeft.isNotEmpty()) {
++                preDelayLeft.fill(0f)
++                preDelayRight.fill(0f)
++            }
++            preDelayIndex = 0
++            wetLeft = 0f
++            wetRight = 0f
++        }
++
++        fun process(inputLeft: Float, inputRight: Float) {
++            val delayedLeft: Float
++            val delayedRight: Float
++            if (preDelaySamples > 0 && preDelayLeft.isNotEmpty()) {
++                val size = preDelayLeft.size
++                val readIndex = (preDelayIndex - preDelaySamples + size) % size
++                delayedLeft = preDelayLeft[readIndex]
++                delayedRight = preDelayRight[readIndex]
++                preDelayLeft[preDelayIndex] = inputLeft
++                preDelayRight[preDelayIndex] = inputRight
++                preDelayIndex = (preDelayIndex + 1) % size
++            } else {
++                delayedLeft = inputLeft
++                delayedRight = inputRight
++            }
++            var left = 0f
++            for (comb in combLeft) left += comb.process(delayedLeft)
++            var right = 0f
++            for (comb in combRight) right += comb.process(delayedRight)
++            left *= COMB_MIX
++            right *= COMB_MIX
++            for (allpass in allpassLeft) left = allpass.process(left)
++            for (allpass in allpassRight) right = allpass.process(right)
++            // A little of each ear reaches the other, so the tail is wide but not hollow.
++            wetLeft = (left * (1f - CROSS) + right * CROSS) * OUTPUT
++            wetRight = (right * (1f - CROSS) + left * CROSS) * OUTPUT
++        }
++
++        private companion object {
++            private const val FEEDBACK = 0.83f
++            const val DAMP_HZ = 4_200.0
++            const val COMB_MIX = 0.25f
++            const val CROSS = 0.22f
++            const val OUTPUT = 0.40f
++            const val MAX_PRE_DELAY_MS = 30f
++            val COMB_MS_LEFT = floatArrayOf(23.7f, 29.1f, 34.3f, 41.1f)
++            val COMB_MS_RIGHT = floatArrayOf(25.3f, 31.1f, 36.7f, 43.9f)
++            val ALLPASS_MS_LEFT = floatArrayOf(5.0f, 1.7f)
++            val ALLPASS_MS_RIGHT = floatArrayOf(5.7f, 2.3f)
++        }
++
++        /** One damped comb: a short delay with feedback and a high-frequency loss. */
++        private class Comb {
++            private var buffer = FloatArray(0)
++            private var index = 0
++            private var damp = 0.5f
++            private var store = 0f
++
++            fun prepare(sampleRate: Int, ms: Float, damping: Float) {
++                buffer = FloatArray(((ms * 0.001f) * sampleRate).toInt().coerceAtLeast(1))
++                damp = damping
++                reset()
++            }
++
++            fun reset() {
++                if (buffer.isNotEmpty()) buffer.fill(0f)
++                index = 0
++                store = 0f
++            }
++
++            fun process(input: Float): Float {
++                val output = buffer[index]
++                store = output * (1f - damp) + store * damp
++                buffer[index] = input + store * FEEDBACK
++                index++
++                if (index >= buffer.size) index = 0
++                return output
++            }
++
++            private companion object {
++                const val FEEDBACK = 0.83f
++            }
++        }
++
++        /** One all-pass diffuser, so the tail has no ringing pattern. */
++        private class Allpass {
++            private var buffer = FloatArray(0)
++            private var index = 0
++
++            fun prepare(sampleRate: Int, ms: Float) {
++                buffer = FloatArray(((ms * 0.001f) * sampleRate).toInt().coerceAtLeast(1))
++                reset()
++            }
++
++            fun reset() {
++                if (buffer.isNotEmpty()) buffer.fill(0f)
++                index = 0
++            }
++
++            fun process(input: Float): Float {
++                val stored = buffer[index]
++                val output = stored - input
++                buffer[index] = input + stored * GAIN
++                index++
++                if (index >= buffer.size) index = 0
++                return output
++            }
++
++            private companion object {
++                const val GAIN = 0.5f
++            }
++        }
++    }
++
++    companion object {
++        const val DEFAULT_RATE_HZ = 0.10f
++        const val MIN_RATE_HZ = 0.02f
++        const val MAX_RATE_HZ = 2f
++        private const val PCM_SCALE = 32768f
++        /** 16D ring speeds: faster CW vocal orb, slower CCW music ring for clear separation. */
++        private const val SIXTEEN_D_RATE_RATIO = 1.35f
++        private const val MUSIC_RING_RATIO = 0.50f
++        /** Speed of the overhead elevation arc for the 16D vocal orb. */
++        private const val OVERHEAD_RATE_RATIO = 0.55f
++        /** Ring widths (16D): vocal outer (100%), highs middle (75%), low-mid inner (45%). */
++        private const val VOCAL_DEPTH_SCALE = 1.0f
++        private const val HIGH_DEPTH_SCALE = 0.75f
++        private const val LOW_DEPTH_SCALE = 0.45f
++        /** Gains making FAST_MID vocal/side separation clearly distinct from raw band split. */
++        private const val FAST_MID_VOCAL_GAIN = 1.15f
++        private const val FAST_MID_SIDE_GAIN = 1.65f
++        /** Tonal separation between 16D vocal orb (+2 dB) and music orb (-1.5 dB). */
++        private const val VOCAL_FOCUS_HZ = 3_000f
++        private const val VOCAL_FOCUS_Q = 1.1f
++        private const val VOCAL_FOCUS_DB = 2.0f
++        private const val MUSIC_DIP_DB = -1.5f
++        /** Overhead elevation cues (Blauert 8 kHz boost, 3 kHz dip, strong zenith narrowing). */
++        private const val OVERHEAD_PEAK_HZ = 8_000f
++        private const val OVERHEAD_PEAK_Q = 1.8f
++        private const val OVERHEAD_PEAK_DB = 8.0f
++        private const val OVERHEAD_DIP_HZ = 3_000f
++        private const val OVERHEAD_DIP_Q = 1.2f
++        private const val OVERHEAD_DIP_DB = -3.5f
++        private const val OVERHEAD_ZENITH_NARROW = 0.80f
++        private const val OVERHEAD_LIFT = 0.16f
++        private const val OVERHEAD_UPDATE_FRAMES = 32
++        /** 3-layer static Dome sphere with extra-wide Equator. */
++        private const val DOME_TAP_L_MS = 11.3
++        private const val DOME_TAP_R_MS = 16.7
++        private const val DOME_LOW_TAP_L_MS = 15.2
++        private const val DOME_LOW_TAP_R_MS = 19.1
++        private const val DOME_RING_MIX = 0.62f
++        private const val DOME_LOWER_MIX = 0.36f
++        private const val DOME_SIDE_WIDEN = 0.55f
++        private const val DOME_EQUATOR_SIDE_WIDEN = 0.95f
++        private const val DOME_EQUATOR_MID_SCALE = 0.88f
++        private const val DOME_OVERHEAD_PEAK_DB = 5.5f
++        private const val DOME_OVERHEAD_DIP_DB = -2.5f
++        private const val DOME_OVERHEAD_LIFT = 0.14f
++        private const val DOME_BASS_GAIN = 1.65f
++        private const val DOME_WET_BOOST = 1.85f
++        /** Pre-delay gap between the listener and the room halo (externalization). */
++        private const val GAP_MS_8D = 12f
++        private const val GAP_MS_16D = 18f
++        /** Room halo levels. */
++        private const val CENTRE_MID_LIFT = 0.08f
++        private const val CENTRE_SIDE_BOOST = 1.0f
++        private const val CENTRE_WET = 0.18f
++        private const val ROOM_WET_FRONT = 0.10f
++        private const val ROOM_WET_BACK = 0.28f
++        private const val SIXTEEN_D_WET_BOOST = 1.75f
++        private const val VOICE_LOW_HZ = 220.0
++        private const val VOICE_HIGH_HZ = 4_200.0
++        private const val AIR_SPLIT_HZ = 6_500.0
++        /** Below this the sound stays in the centre, so the kick and the sub do not fly around. */
++        private const val BASS_LOCK_HZ = 150.0
++        /** Gentle random drift of the orbit speed. */
++        private const val RATE_WANDER = 0.04f
++        private const val WANDER_SECONDS = 0.9f
++        private const val WANDER_GLIDE = 0.08f
++    }
++}
+diff --git a/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceStemLoader.kt b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceStemLoader.kt
+new file mode 100644
+index 0000000..501eb48
+--- /dev/null
++++ b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceStemLoader.kt
+@@ -0,0 +1,296 @@
++/**
++ * Convx Project (C) 2026
++ * Licensed under GPL-3.0 | See git history for contributors
++ */
++
++package com.convx.music.playback.audio
++
++import android.content.Context
++import android.media.MediaDataSource
++import android.net.Uri
++import android.util.Log
++import com.convx.music.playback.smart.AudioDecoder
++import com.convx.music.playback.smart.MelSpectrogram
++import com.convx.music.playback.smart.StemQuality
++import com.convx.music.playback.smart.StemSeparator
++import com.convx.music.playback.smart.StemStore
++import java.io.RandomAccessFile
++import java.nio.ByteBuffer
++import java.util.concurrent.LinkedBlockingQueue
++import java.util.concurrent.ThreadPoolExecutor
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicInteger
++import kotlin.math.abs
++import kotlin.math.max
++import kotlin.math.roundToInt
++
++/**
++ * The shared stem pool for 16D. It reads and writes the same files as automix
++ * ([StemStore] under `filesDir/stems/`) through [StemSeparator], so a song split once is
++ * reused by either path.
++ */
++object PanSpaceStemPool {
++    val fastStems: List<String> = listOf("vocals", "instrumental")
++    val demucsStems: List<String> = listOf("drums", "bass", "other", "vocals")
++
++    /**
++     * Picks the stems present in the pool. Both the fast 2-stem set and the Demucs 4-stem
++     * set are accepted; [preferDemucs] only decides which one wins when both are saved.
++     */
++    fun pick(existing: (String) -> Boolean, preferDemucs: Boolean): List<String>? {
++        val hasFast = fastStems.all(existing)
++        val hasDemucs = demucsStems.all(existing)
++        return when {
++            preferDemucs && hasDemucs -> demucsStems
++            hasFast -> fastStems
++            hasDemucs -> demucsStems
++            else -> null
++        }
++    }
++
++    fun available(context: Context, songId: String, preferDemucs: Boolean): List<String>? =
++        pick({ StemStore.stem(context, songId, it).exists() }, preferDemucs)
++
++    /**
++     * Returns a complete stem set from the pool, splitting the song into it first when it is
++     * missing. Demucs falls back to the fast 2-stem split when its model is not installed
++     * because [StemSeparator.stemNames] chooses the stem list.
++     */
++    fun ensure(
++        context: Context,
++        songId: String,
++        uri: Uri,
++        durationSeconds: Int,
++        mode: PanSpaceStemMode,
++        isCurrent: () -> Boolean,
++    ): List<String>? {
++        val preferDemucs = mode == PanSpaceStemMode.DEMUCS
++        available(context, songId, preferDemucs)?.let { return it }
++        val quality = if (preferDemucs) StemQuality.DEMUCS else StemQuality.FAST
++        if (!StemSeparator.separate(context, songId, uri, durationSeconds, quality, isCurrent)) {
++            return null
++        }
++        return available(context, songId, preferDemucs)
++    }
++}
++
++/** Decoded stereo PCM for one 16D stem path, already resampled to the playback rate. */
++class PanSpaceStemTrack(
++    val songId: String,
++    val sampleRate: Int,
++    val vocals: ShortArray,
++    val rest: ShortArray,
++) {
++    val frames: Int get() = minOf(vocals.size, rest.size) / 2
++}
++
++/**
++ * Loads the 16D stems off the audio thread. [PanSpaceStemTrack] holds the vocal stem and one
++ * music stream (the instrumental for fast stems, or drums + bass + other for Demucs stems),
++ * both as interleaved 16-bit stereo at the player's sample rate.
++ */
++class PanSpaceStemLoader(context: Context) {
++    private val appContext = context.applicationContext
++    private val worker = ThreadPoolExecutor(
++        1,
++        1,
++        30L,
++        TimeUnit.SECONDS,
++        LinkedBlockingQueue(),
++    ) { runnable ->
++        Thread(runnable, "ConvxPanSpaceStems").apply { isDaemon = true }
++    }.apply { allowCoreThreadTimeOut(true) }
++    private val serial = AtomicInteger(0)
++
++    @Volatile private var cachedKey: String? = null
++    @Volatile private var cachedTrack: PanSpaceStemTrack? = null
++
++    fun cancel() {
++        serial.incrementAndGet()
++    }
++
++    fun request(
++        songId: String,
++        uri: Uri,
++        durationSeconds: Int,
++        mode: PanSpaceStemMode,
++        sampleRate: Int,
++        onReady: (PanSpaceStemTrack?) -> Unit,
++    ) {
++        val token = serial.incrementAndGet()
++        val key = "$songId|$mode|$sampleRate"
++        worker.execute {
++            if (token != serial.get()) return@execute
++            val cached = cachedTrack
++            if (cached != null && cachedKey == key) {
++                onReady(cached)
++                return@execute
++            }
++            // Drop the last track before a new split so the old PCM arrays are freed in time.
++            cachedKey = null
++            cachedTrack = null
++            val isCurrent = { token == serial.get() }
++            val track = try {
++                build(songId, uri, durationSeconds, mode, sampleRate, isCurrent)
++            } catch (error: Throwable) {
++                Log.w(TAG, "16D stem load failed for $songId", error)
++                null
++            }
++            if (token != serial.get()) return@execute
++            if (track != null) {
++                cachedKey = key
++                cachedTrack = track
++            }
++            onReady(track)
++        }
++    }
++
++    private fun build(
++        songId: String,
++        uri: Uri,
++        durationSeconds: Int,
++        mode: PanSpaceStemMode,
++        sampleRate: Int,
++        isCurrent: () -> Boolean,
++    ): PanSpaceStemTrack? {
++        val names = PanSpaceStemPool.ensure(appContext, songId, uri, durationSeconds, mode, isCurrent)
++            ?: return null
++        if (!isCurrent()) return null
++        val vocal = decodeStem(StemStore.vocals(appContext, songId), sampleRate, isCurrent)
++            ?: return null
++        var rest: FloatPcm? = null
++        for (name in names) {
++            if (name == "vocals") continue
++            val part = decodeStem(StemStore.stem(appContext, songId, name), sampleRate, isCurrent)
++                ?: return null
++            rest = rest?.let { mix(it, part) } ?: part
++        }
++        val restPcm = rest ?: return null
++        val frames = maxOf(vocal.left.size, vocal.right.size, restPcm.left.size, restPcm.right.size)
++        if (frames <= 0) return null
++        return PanSpaceStemTrack(
++            songId = songId,
++            sampleRate = sampleRate,
++            vocals = toInterleaved(vocal, frames),
++            rest = toInterleaved(restPcm, frames),
++        )
++    }
++
++    private fun decodeStem(
++        file: java.io.File,
++        targetRate: Int,
++        isCurrent: () -> Boolean,
++    ): FloatPcm? {
++        if (!file.exists()) return null
++        val source = FileMediaDataSource.open(file) ?: return null
++        val decoded = source.use {
++            AudioDecoder.decodeRegionStereo(
++                it,
++                0.0,
++                StemSeparator.MAX_SECONDS.toDouble(),
++                isCurrent,
++            )
++        } ?: return null
++        val pcm = decoded.first
++        val startSeconds = decoded.second
++        val inputRate = pcm.sampleRate
++        if (inputRate <= 0.0) return null
++        var left = pcm.left
++        var right = pcm.right
++        if (abs(inputRate - targetRate) > 1.0) {
++            left = resample(left, inputRate, targetRate.toDouble()) ?: return null
++            right = resample(right, inputRate, targetRate.toDouble()) ?: return null
++        }
++        // Decoding starts at the closest sync sample; pad so a late start still lines up with
++        // the playing position instead of moving the whole stem earlier.
++        val padFrames = (startSeconds * targetRate).roundToInt().coerceAtLeast(0)
++        if (padFrames > 0) {
++            left = padStart(left, padFrames)
++            right = padStart(right, padFrames)
++        }
++        return FloatPcm(left, right)
++    }
++
++    private fun resample(samples: FloatArray, inputRate: Double, outputRate: Double): FloatArray? {
++        if (samples.isEmpty() || inputRate <= 0.0 || outputRate <= 0.0) return null
++        MelSpectrogram.resample(samples, inputRate, outputRate)?.let { return it }
++        val outputSize = max(1, (samples.size * outputRate / inputRate).roundToInt())
++        val ratio = inputRate / outputRate
++        val output = FloatArray(outputSize)
++        for (index in 0 until outputSize) {
++            val position = index * ratio
++            val whole = position.toInt()
++            val fraction = (position - whole).toFloat()
++            val first = samples.getOrElse(whole) { 0f }
++            val second = samples.getOrElse(whole + 1) { 0f }
++            output[index] = first + (second - first) * fraction
++        }
++        return output
++    }
++
++    private fun padStart(samples: FloatArray, frames: Int): FloatArray {
++        if (frames <= 0) return samples
++        val padded = FloatArray(frames + samples.size)
++        samples.copyInto(padded, frames)
++        return padded
++    }
++
++    private fun mix(first: FloatPcm, second: FloatPcm): FloatPcm {
++        val frames = maxOf(first.left.size, first.right.size, second.left.size, second.right.size)
++        val left = FloatArray(frames)
++        val right = FloatArray(frames)
++        for (index in 0 until frames) {
++            if (index < first.left.size) left[index] += first.left[index]
++            if (index < first.right.size) right[index] += first.right[index]
++            if (index < second.left.size) left[index] += second.left[index]
++            if (index < second.right.size) right[index] += second.right[index]
++        }
++        return FloatPcm(left, right)
++    }
++
++    private fun toInterleaved(pcm: FloatPcm, frames: Int): ShortArray {
++        val output = ShortArray(frames * 2)
++        for (frame in 0 until frames) {
++            val left = if (frame < pcm.left.size) pcm.left[frame] else 0f
++            val right = if (frame < pcm.right.size) pcm.right[frame] else 0f
++            output[frame * 2] = toPcm16(left)
++            output[frame * 2 + 1] = toPcm16(right)
++        }
++        return output
++    }
++
++    private fun toPcm16(sample: Float): Short =
++        (sample.coerceIn(-1f, 1f) * 32768f).roundToInt().coerceIn(-32768, 32767).toShort()
++
++    private class FloatPcm(val left: FloatArray, val right: FloatArray)
++
++    private class FileMediaDataSource private constructor(
++        private val file: RandomAccessFile,
++    ) : MediaDataSource() {
++        private val channel = file.channel
++        private val size = channel.size()
++
++        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
++            if (size == 0) return 0
++            val read = channel.read(ByteBuffer.wrap(buffer, offset, size), position)
++            return if (read <= 0) -1 else read
++        }
++
++        override fun getSize(): Long = size
++
++        override fun close() {
++            runCatching { channel.close() }
++            runCatching { file.close() }
++        }
++
++        companion object {
++            fun open(file: java.io.File): FileMediaDataSource? = runCatching {
++                FileMediaDataSource(RandomAccessFile(file, "r"))
++            }.getOrNull()
++        }
++    }
++
++    private companion object {
++        const val TAG = "ConvxPanSpaceStems"
++    }
++}
+diff --git a/app/src/main/kotlin/com/convx/music/ui/screens/equalizer/axion/AxionEqScreen.kt b/app/src/main/kotlin/com/convx/music/ui/screens/equalizer/axion/AxionEqScreen.kt
+index 5d2e2ba..8b7cbba 100644
+--- a/app/src/main/kotlin/com/convx/music/ui/screens/equalizer/axion/AxionEqScreen.kt
++++ b/app/src/main/kotlin/com/convx/music/ui/screens/equalizer/axion/AxionEqScreen.kt
+@@ -44,8 +44,19 @@ import kotlin.math.abs
+ import racra.compose.smooth_corner_rect_library.AbsoluteSmoothCornerShape
+ import com.convx.music.ui.component.ScreenPage
+ import com.convx.music.constants.BitPerfectKey
++import com.convx.music.constants.PanSpaceAmountKey
++import com.convx.music.constants.PanSpaceModeKey
++import com.convx.music.constants.PanSpaceRateKey
++import com.convx.music.constants.PanSpaceReverbAmountKey
++import com.convx.music.constants.PanSpaceReverbKey
++import com.convx.music.constants.PanSpaceStemModeKey
+ import com.convx.music.constants.SpatialAudioKey
++import com.convx.music.playback.audio.PanSpaceEngine
++import com.convx.music.playback.audio.PanSpaceMode
++import com.convx.music.playback.audio.PanSpaceStemMode
++import com.convx.music.utils.rememberEnumPreference
+ import com.convx.music.utils.rememberPreference
++import kotlin.math.roundToInt
+ import com.convx.music.eq.data.ParametricEQBand
+ import androidx.compose.foundation.text.KeyboardOptions
+ import androidx.compose.ui.text.input.KeyboardType
+@@ -69,6 +80,12 @@ fun AxionEqScreen(
+     val preamp by viewModel.preamp.collectAsStateWithLifecycle()
+     val (spatialAudio, onSpatialAudioChange) = rememberPreference(SpatialAudioKey, false)
+     val (bitPerfect) = rememberPreference(BitPerfectKey, false)
++    val (panSpaceMode, onPanSpaceModeChange) = rememberEnumPreference(PanSpaceModeKey, PanSpaceMode.OFF)
++    val (panSpaceAmount, onPanSpaceAmountChange) = rememberPreference(PanSpaceAmountKey, 0.5f)
++    val (panSpaceRate, onPanSpaceRateChange) = rememberPreference(PanSpaceRateKey, PanSpaceEngine.DEFAULT_RATE_HZ)
++    val (panSpaceReverb, onPanSpaceReverbChange) = rememberPreference(PanSpaceReverbKey, false)
++    val (panSpaceReverbAmount, onPanSpaceReverbAmountChange) = rememberPreference(PanSpaceReverbAmountKey, 0.5f)
++    val (panSpaceStemMode, onPanSpaceStemModeChange) = rememberEnumPreference(PanSpaceStemModeKey, PanSpaceStemMode.OFF)
+     val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
+     val importSucceeded by viewModel.importSucceeded.collectAsStateWithLifecycle()
+     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+@@ -128,6 +145,33 @@ fun AxionEqScreen(
+                 )
+             )
+ 
++            PanSpaceReverbToggle(
++                checked = panSpaceReverb,
++                onCheckedChange = onPanSpaceReverbChange,
++                enabled = !bitPerfect,
++            )
++            if (panSpaceReverb && !bitPerfect) {
++                PanSpaceSlider(
++                    label = stringResource(R.string.pan_space_reverb_amount),
++                    valueLabel = "${(panSpaceReverbAmount * 100).roundToInt()}%",
++                    value = panSpaceReverbAmount,
++                    valueRange = 0f..1f,
++                    onValueChange = onPanSpaceReverbAmountChange,
++                )
++            }
++
++            PanSpaceControls(
++                mode = panSpaceMode,
++                onModeChange = onPanSpaceModeChange,
++                amount = panSpaceAmount,
++                onAmountChange = onPanSpaceAmountChange,
++                rate = panSpaceRate,
++                onRateChange = onPanSpaceRateChange,
++                stemMode = panSpaceStemMode,
++                onStemModeChange = onPanSpaceStemModeChange,
++                bitPerfect = bitPerfect,
++            )
++
+             SingleChoiceSegmentedButtonRow(
+                 modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+             ) {
+@@ -206,6 +250,180 @@ fun AxionEqScreen(
+     }
+ }
+ 
++/**
++ * Surround placement. Centre keeps the vocal in front, 8D turns the whole mix as one ball,
++ * and 16D turns a voice ball and a bass ball in opposite directions.
++ */
++@Composable
++private fun PanSpaceReverbToggle(
++    checked: Boolean,
++    onCheckedChange: (Boolean) -> Unit,
++    enabled: Boolean,
++) {
++    Row(
++        modifier = Modifier
++            .fillMaxWidth()
++            .padding(horizontal = 8.dp, vertical = 4.dp),
++        horizontalArrangement = Arrangement.SpaceBetween,
++    ) {
++        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
++            Text(
++                text = stringResource(R.string.pan_space_reverb),
++                style = AppTheme.typography.titleSmall,
++            )
++            Text(
++                text = stringResource(R.string.pan_space_reverb_description),
++                style = AppTheme.typography.bodyMedium,
++                color = AppTheme.colorScheme.onSurfaceVariant,
++            )
++        }
++        androidx.compose.material3.Switch(
++            checked = checked,
++            onCheckedChange = onCheckedChange,
++            enabled = enabled,
++        )
++    }
++}
++
++@Composable
++private fun PanSpaceControls(
++    mode: PanSpaceMode,
++    onModeChange: (PanSpaceMode) -> Unit,
++    amount: Float,
++    onAmountChange: (Float) -> Unit,
++    rate: Float,
++    onRateChange: (Float) -> Unit,
++    stemMode: PanSpaceStemMode,
++    onStemModeChange: (PanSpaceStemMode) -> Unit,
++    bitPerfect: Boolean,
++) {
++    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
++        Text(
++            text = stringResource(R.string.pan_space_title),
++            style = AppTheme.typography.titleSmall,
++            color = AppTheme.colorScheme.primary,
++            modifier = Modifier.padding(start = 8.dp),
++        )
++        SingleChoiceSegmentedButtonRow(
++            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
++        ) {
++            PanSpaceMode.entries.forEach { value ->
++                SegmentedButton(
++                    selected = mode == value,
++                    onClick = {
++                        // A moving mode at zero amount would be silent; give it a usable start.
++                        if (value != PanSpaceMode.OFF && amount <= 0f) onAmountChange(0.5f)
++                        onModeChange(value)
++                    },
++                    enabled = !bitPerfect,
++                    label = { Text(stringResource(value.labelRes())) },
++                )
++            }
++        }
++        Text(
++            text = stringResource(
++                if (bitPerfect) {
++                    R.string.spatial_audio_disabled_by_bit_perfect
++                } else {
++                    mode.descriptionRes()
++                },
++            ),
++            style = AppTheme.typography.bodyMedium,
++            color = AppTheme.colorScheme.onSurfaceVariant,
++            modifier = Modifier.padding(horizontal = 8.dp),
++        )
++        if (mode != PanSpaceMode.OFF && !bitPerfect) {
++            PanSpaceSlider(
++                label = stringResource(R.string.pan_space_amount),
++                valueLabel = "${(amount * 100).roundToInt()}%",
++                value = amount,
++                valueRange = 0f..1f,
++                onValueChange = onAmountChange,
++            )
++            if (mode != PanSpaceMode.DOME) PanSpaceSlider(
++                label = stringResource(R.string.pan_space_speed),
++                valueLabel = stringResource(
++                    R.string.pan_space_seconds_per_turn,
++                    "${((10f / rate.coerceAtLeast(PanSpaceEngine.MIN_RATE_HZ)).roundToInt() / 10f)}",
++                ),
++                value = rate,
++                valueRange = PanSpaceEngine.MIN_RATE_HZ..PanSpaceEngine.MAX_RATE_HZ,
++                onValueChange = onRateChange,
++            )
++            if (mode == PanSpaceMode.SIXTEEN_D) {
++                Text(
++                    text = stringResource(R.string.pan_space_stem_mode),
++                    style = AppTheme.typography.bodyMedium,
++                    color = AppTheme.colorScheme.onSurfaceVariant,
++                    modifier = Modifier.padding(horizontal = 8.dp),
++                )
++                SingleChoiceSegmentedButtonRow(
++                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
++                ) {
++                    PanSpaceStemMode.entries.forEach { value ->
++                        SegmentedButton(
++                            selected = stemMode == value,
++                            onClick = { onStemModeChange(value) },
++                            label = { Text(stringResource(value.labelRes())) },
++                        )
++                    }
++                }
++            }
++        }
++    }
++}
++
++private fun PanSpaceStemMode.labelRes(): Int = when (this) {
++    PanSpaceStemMode.OFF -> R.string.pan_space_stem_off
++    PanSpaceStemMode.FAST_MID -> R.string.pan_space_stem_fast
++    PanSpaceStemMode.DEMUCS -> R.string.pan_space_stem_demucs
++}
++
++private fun PanSpaceMode.labelRes(): Int = when (this) {
++    PanSpaceMode.OFF -> R.string.pan_space_off
++    PanSpaceMode.CENTRE -> R.string.pan_space_centre
++    PanSpaceMode.EIGHT_D -> R.string.pan_space_eight_d
++    PanSpaceMode.SIXTEEN_D -> R.string.pan_space_sixteen_d
++    PanSpaceMode.DOME -> R.string.pan_space_dome
++}
++
++private fun PanSpaceMode.descriptionRes(): Int = when (this) {
++    PanSpaceMode.OFF -> R.string.pan_space_description
++    PanSpaceMode.CENTRE -> R.string.pan_space_centre_description
++    PanSpaceMode.EIGHT_D -> R.string.pan_space_eight_d_description
++    PanSpaceMode.SIXTEEN_D -> R.string.pan_space_sixteen_d_description
++    PanSpaceMode.DOME -> R.string.pan_space_dome_description
++}
++
++@Composable
++private fun PanSpaceSlider(
++    label: String,
++    valueLabel: String,
++    value: Float,
++    valueRange: ClosedFloatingPointRange<Float>,
++    onValueChange: (Float) -> Unit,
++) {
++    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
++        Row(
++            modifier = Modifier.fillMaxWidth(),
++            horizontalArrangement = Arrangement.SpaceBetween,
++        ) {
++            Text(text = label, style = AppTheme.typography.bodyMedium)
++            Text(
++                text = valueLabel,
++                style = AppTheme.typography.bodyMedium,
++                color = AppTheme.colorScheme.onSurfaceVariant,
++            )
++        }
++        Slider(
++            value = value,
++            onValueChange = onValueChange,
++            valueRange = valueRange,
++            modifier = Modifier.fillMaxWidth(),
++        )
++    }
++}
++
+ @Composable
+ private fun SimpleEqMode(
+     bandGains: FloatArray,
+diff --git a/app/src/main/res/values/convx_strings.xml b/app/src/main/res/values/convx_strings.xml
+index a45a24f..af19812 100644
+--- a/app/src/main/res/values/convx_strings.xml
++++ b/app/src/main/res/values/convx_strings.xml
+@@ -469,6 +469,29 @@
+     <string name="audio_bit_perfect_description_sw">Turns off EQ and silence-skip so nothing touches the samples. True hardware bit-perfect passthrough needs Android 14+, a USB DAC, and OEM support — not available on this device right now</string>
+     <string name="audio_bit_perfect_disabled_by_crossfade">Disabled because Crossfade is active</string>
+ 
++    <!-- Surround placement -->
++    <string name="pan_space_title">Placement</string>
++    <string name="pan_space_off">Off</string>
++    <string name="pan_space_centre">Centre</string>
++    <string name="pan_space_eight_d">8D</string>
++    <string name="pan_space_sixteen_d">16D</string>
++    <string name="pan_space_dome">Dome</string>
++    <string name="pan_space_description">Choose how the music moves around your head. Use headphones or speakers on both sides</string>
++    <string name="pan_space_centre_description">Locks vocal/mid in the centre and orbits the sides 360° counter-clockwise around your head</string>
++    <string name="pan_space_eight_d_description">Keeps bass centred and orbits the mix counter-clockwise with an extra gap, open front pass, and back tailing halo</string>
++    <string name="pan_space_sixteen_d_description">Keeps bass centred, orbits vocals clockwise and overhead above your head, while low-mids and highs orbit anti-clockwise together</string>
++    <string name="pan_space_dome_description">Anchors bass in the centre and wraps everything else in a 3-layer sphere with an extra-wide equator</string>
++    <string name="pan_space_amount">Amount</string>
++    <string name="pan_space_speed">Turn speed</string>
++    <string name="pan_space_seconds_per_turn">%1$s s per turn</string>
++    <string name="pan_space_reverb">Reverb</string>
++    <string name="pan_space_reverb_description">Adds a spacious stereo room tail around the orbiting sound</string>
++    <string name="pan_space_reverb_amount">Reverb level</string>
++    <string name="pan_space_stem_mode">16D vocal split</string>
++    <string name="pan_space_stem_off">Bands</string>
++    <string name="pan_space_stem_fast">Fast Mid</string>
++    <string name="pan_space_stem_demucs">Demucs (fallback)</string>
++
+     <!-- Spatial audio -->
+     <string name="spatial_audio">Spatial audio</string>
+     <string name="spatial_audio_description">Widens stereo tracks for a more immersive, out-of-the-head feel on headphones</string>
+diff --git a/app/src/test/kotlin/com/convx/music/playback/audio/PanSpaceEngineTest.kt b/app/src/test/kotlin/com/convx/music/playback/audio/PanSpaceEngineTest.kt
+new file mode 100644
+index 0000000..4431fb0
+--- /dev/null
++++ b/app/src/test/kotlin/com/convx/music/playback/audio/PanSpaceEngineTest.kt
+@@ -0,0 +1,393 @@
++/**
++ * Convx Project (C) 2026
++ * Licensed under GPL-3.0 | See git history for contributors
++ */
++
++package com.convx.music.playback.audio
++
++import org.junit.Assert.assertArrayEquals
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import kotlin.math.PI
++import kotlin.math.abs
++import kotlin.math.sin
++import kotlin.math.sqrt
++
++class PanSpaceEngineTest {
++
++    private fun engine(
++        mode: PanSpaceMode,
++        amount: Float,
++        rateHz: Float = PanSpaceEngine.DEFAULT_RATE_HZ,
++    ) = PanSpaceEngine().apply {
++        this.mode = mode
++        this.amount = amount
++        this.rateHz = rateHz
++        this.wanderScale = 0f
++    }
++
++    private fun stereo(frames: Int, left: (Int) -> Int, right: (Int) -> Int): ShortArray =
++        ShortArray(frames * 2) { index ->
++            val frame = index / 2
++            (if (index % 2 == 0) left(frame) else right(frame)).toShort()
++        }
++
++    /** A centred tone: the same sample in both ears. */
++    private fun centredTone(frames: Int, hz: Double, amplitude: Int = 8000): ShortArray {
++        val sample = { frame: Int ->
++            (sin(2.0 * PI * hz * frame / 44_100.0) * amplitude).toInt()
++        }
++        return stereo(frames, sample, sample)
++    }
++
++    private fun rms(pcm: ShortArray, channel: Int, from: Int, until: Int): Double {
++        var sum = 0.0
++        for (frame in from until until) {
++            val value = pcm[frame * 2 + channel].toDouble()
++            sum += value * value
++        }
++        return sqrt(sum / (until - from))
++    }
++
++    @Test
++    fun offModeLeavesEverySampleAlone() {
++        val pcm = stereo(512, { it * 40 - 8000 }, { -it * 25 + 3000 })
++        val expected = pcm.copyOf()
++        engine(PanSpaceMode.OFF, 1f).process(pcm, 512, 44_100)
++        assertArrayEquals(expected, pcm)
++    }
++
++    @Test
++    fun zeroAmountLeavesEverySampleAlone() {
++        val pcm = stereo(512, { it * 40 - 8000 }, { -it * 25 + 3000 })
++        val expected = pcm.copyOf()
++        engine(PanSpaceMode.CENTRE, 0f).process(pcm, 512, 44_100)
++        assertArrayEquals(expected, pcm)
++    }
++
++    /** A centred signal has no side, so in CENTRE mode the vocal must stay put. */
++    @Test
++    fun centreModeKeepsTheCentreCentred() {
++        val frames = 4096
++        val pcm = stereo(frames, { it * 30 - 20_000 }, { it * 30 - 20_000 })
++        engine(PanSpaceMode.CENTRE, 1f, rateHz = 0.5f).process(pcm, frames, 44_100)
++        repeat(frames) { frame ->
++            assertEquals(
++                "frame $frame drifted apart",
++                pcm[frame * 2].toInt(),
++                pcm[frame * 2 + 1].toInt(),
++            )
++        }
++    }
++
++    @Test
++    fun centreModeSweepsTheSideOverTime() {
++        val frames = 44_100
++        val pcm = stereo(frames, { 8000 }, { -8000 })
++        engine(PanSpaceMode.CENTRE, 1f, rateHz = 1f).process(pcm, frames, 44_100)
++        val firstRight = pcm[(frames / 8) * 2 + 1].toInt()
++        val lastRight = pcm[(frames - 1) * 2 + 1].toInt()
++        assertTrue("the orbit did not move: $firstRight then $lastRight", firstRight != lastRight)
++    }
++
++    /** 8D must move the centre too: a fully centred signal ends up in one ear, then the other. */
++    @Test
++    fun eightDMovesACentredMixFromEarToEar() {
++        val frames = 44_100
++        val pcm = centredTone(frames, 1_000.0)
++        engine(PanSpaceMode.EIGHT_D, 1f, rateHz = 1f).process(pcm, frames, 44_100)
++        // At the start the ball is on the right; half a turn later it is on the left.
++        val startLeft = rms(pcm, 0, 1_000, 3_000)
++        val startRight = rms(pcm, 1, 1_000, 3_000)
++        val halfLeft = rms(pcm, 0, 20_000, 22_000)
++        val halfRight = rms(pcm, 1, 20_000, 22_000)
++        assertTrue("start was not on the right: L=$startLeft R=$startRight", startRight > startLeft)
++        assertTrue("half a turn later it was not on the left: L=$halfLeft R=$halfRight", halfLeft > halfRight)
++    }
++
++    /** The stereo image must survive the move: a wide track stays wide in front of the face. */
++    @Test
++    fun eightDKeepsTheStereoImageAcrossTheFront() {
++        val frames = 22_050
++        // The left ear is twice as loud as the right, so the ratio shows any mix to mono.
++        val pcm = stereo(
++            frames,
++            { frame -> (sin(2.0 * PI * 1_000.0 * frame / 44_100.0) * 6_000).toInt() },
++            { frame -> (sin(2.0 * PI * 1_000.0 * frame / 44_100.0) * 3_000).toInt() },
++        )
++        engine(PanSpaceMode.EIGHT_D, 1f, rateHz = 1f).process(pcm, frames, 44_100)
++        // A quarter turn in, the ball crosses the forehead with full stereo separation.
++        val left = rms(pcm, 0, 10_600, 11_500)
++        val right = rms(pcm, 1, 10_600, 11_500)
++        val ratio = left / right
++        assertTrue(
++            "the stereo image collapsed in front: L=$left R=$right",
++            ratio > 1.5 && ratio < 2.6,
++        )
++    }
++
++    /** A small amount must blend back to the plain track, with every cue turned down. */
++    @Test
++    fun lowAmountKeepsTheTrackCloseToTheOriginal() {
++        val frames = 8_000
++        val pcm = stereo(
++            frames,
++            { frame -> (sin(2.0 * PI * 1_000.0 * frame / 44_100.0) * 6_000).toInt() },
++            { frame -> (sin(2.0 * PI * 1_000.0 * frame / 44_100.0) * 2_000).toInt() },
++        )
++        val originalLeft = rms(pcm, 0, 2_000, frames)
++        val originalRight = rms(pcm, 1, 2_000, frames)
++        engine(PanSpaceMode.EIGHT_D, 0.002f, rateHz = 1f).process(pcm, frames, 44_100)
++        val left = rms(pcm, 0, 2_000, frames)
++        val right = rms(pcm, 1, 2_000, frames)
++        assertTrue("the level changed: $originalLeft -> $left", abs(left / originalLeft - 1.0) < 0.05)
++        assertTrue("the right level changed: $originalRight -> $right", abs(right / originalRight - 1.0) < 0.05)
++        assertTrue("the stereo image changed: L=$left R=$right", abs(left / right - 3.0) < 0.2)
++    }
++
++    /** 16D: the voice band starts on the right, the rest of the mix starts on the left. */
++    @Test
++    fun sixteenDStartsTheVoiceBallRightAndTheRestBallLeft() {
++        val frames = 8_000
++        val from = 2_000
++        val until = 4_000
++
++        val voicePcm = centredTone(frames, 2_000.0)
++        engine(PanSpaceMode.SIXTEEN_D, 1f, rateHz = 1f).process(voicePcm, frames, 44_100)
++        assertTrue(
++            "voice band is not on the right",
++            rms(voicePcm, 1, from, until) > rms(voicePcm, 0, from, until),
++        )
++
++        val restPcm = centredTone(frames, 10_000.0, amplitude = 3_000)
++        engine(PanSpaceMode.SIXTEEN_D, 1f, rateHz = 1f).process(restPcm, frames, 44_100)
++        assertTrue(
++            "rest band is not on the left",
++            rms(restPcm, 0, from, until) > rms(restPcm, 1, from, until),
++        )
++    }
++
++    /** The two balls must not share one position: each one has its own ear cues. */
++    @Test
++    fun sixteenDGivesEachBallItsOwnPlace() {
++        val frames = 4_000
++        val engine = engine(PanSpaceMode.SIXTEEN_D, 1f, rateHz = 0.3f)
++        val pcm = centredTone(frames, 1_000.0)
++        engine.process(pcm, frames, 44_100)
++
++        assertTrue("both balls share one spatialiser", engine.voiceSpatializer !== engine.restSpatializer)
++        assertTrue(
++            "both balls sit at the same side: " +
++                "voice=${engine.voiceSpatializer.lastLateral} rest=${engine.restSpatializer.lastLateral}",
++            abs(engine.voiceSpatializer.lastLateral - engine.restSpatializer.lastLateral) > 0.5f,
++        )
++        assertTrue(
++            "both balls face the same way: " +
++                "voice=${engine.voiceSpatializer.lastFrontBack} rest=${engine.restSpatializer.lastFrontBack}",
++            abs(engine.voiceSpatializer.lastFrontBack - engine.restSpatializer.lastFrontBack) > 0.01f,
++        )
++    }
++
++    /** 16D with saved stems must use the vocal stem for the voice ball and the rest stem for the music ball. */
++    @Test
++    fun sixteenDProcessStemsUsesTheSavedStems() {
++        val frames = 8_000
++        val from = 2_000
++        val until = 4_000
++
++        val vocalPcm = centredTone(frames, 2_000.0)
++        val emptyRest = ShortArray(frames * 2)
++        engine(PanSpaceMode.SIXTEEN_D, 1f, rateHz = 1f).processStems(vocalPcm, emptyRest, frames, 44_100)
++        assertTrue(
++            "vocal stem is not on the right",
++            rms(vocalPcm, 1, from, until) > rms(vocalPcm, 0, from, until),
++        )
++
++        val restOutput = ShortArray(frames * 2)
++        val restPcm = centredTone(frames, 1_000.0, amplitude = 3_000)
++        engine(PanSpaceMode.SIXTEEN_D, 1f, rateHz = 1f).processStems(restOutput, restPcm, frames, 44_100)
++        assertTrue(
++            "rest stem is not on the left",
++            rms(restOutput, 0, from, until) > rms(restOutput, 1, from, until),
++        )
++    }
++
++    /** A voice placed to one side must delay the far ear more than the near ear. */
++    @Test
++    fun aVoiceAtTheSideDelaysTheFarEar() {
++        val voice = PanSpaceEngine.SpatialVoice()
++        voice.prepare(44_100)
++
++        val left = ArrayList<Float>()
++        val right = ArrayList<Float>()
++        voice.process(1f, 1f, lateral = 0.5f, frontBack = 0f, depth = 1f)
++        left += voice.outLeft
++        right += voice.outRight
++        repeat(200) {
++            voice.process(0f, 0f, lateral = 0.5f, frontBack = 0f, depth = 1f)
++            left += voice.outLeft
++            right += voice.outRight
++        }
++
++        // The ball is to the right, so the left ear is the far ear and hears it later.
++        val leftOnset = left.indexOfFirst { abs(it) > 1e-5f }
++        val rightOnset = right.indexOfFirst { abs(it) > 1e-5f }
++        assertTrue("the far ear had no delay: left=$leftOnset right=$rightOnset", leftOnset > rightOnset + 8)
++    }
++
++    /** The outer ear must shape the front and the back of the same ball differently. */
++    @Test
++    fun theOuterEarShapesFrontAndBackDifferently() {
++        fun energy(frontBack: Float, hz: Double): Double {
++            val voice = PanSpaceEngine.SpatialVoice()
++            voice.prepare(44_100)
++            var sum = 0.0
++            repeat(8_000) { frame ->
++                val sample = (sin(2.0 * PI * hz * frame / 44_100.0) * 4_000).toFloat()
++                voice.process(sample, sample, lateral = 0f, frontBack = frontBack, depth = 1f)
++                if (frame > 4_000) {
++                    sum += voice.outLeft * voice.outLeft + voice.outRight * voice.outRight
++                }
++            }
++            return sqrt(sum)
++        }
++
++        val front = energy(1f, 3_200.0)
++        val back = energy(-1f, 3_200.0)
++        assertTrue("the front ball was not brighter: front=$front back=$back", front > back * 1.1)
++    }
++
++    /** The bass split must add up flat at 150 Hz, with no notch from the phase. */
++    @Test
++    fun theBassLockCrossoverSumsFlat() {
++        val split = PanSpaceEngine.BandSplit()
++        split.design(44_100, 150.0)
++
++        listOf(60.0, 150.0, 400.0, 2_000.0).forEach { hz ->
++            var input = 0.0
++            var output = 0.0
++            repeat(44_100) { frame ->
++                val sample = sin(2.0 * PI * hz * frame / 44_100.0).toFloat()
++                val sum = split.lowPart(sample) + split.highPart(sample)
++                if (frame > 8_820) {
++                    input += sample * sample
++                    output += sum * sum
++                }
++            }
++            val ratio = sqrt(output / input)
++            assertTrue(
++                "bass + body is not flat at $hz Hz: ratio=$ratio",
++                ratio > 0.97 && ratio < 1.03,
++            )
++        }
++    }
++
++    /** 80 Hz must stay in both ears: the bass lock keeps the kick from flying around. */
++    @Test
++    fun sixteenDKeepsTheDeepBassCentred() {
++        val frames = 16_000
++        val pcm = centredTone(frames, 80.0)
++        engine(PanSpaceMode.SIXTEEN_D, 1f, rateHz = 1f).process(pcm, frames, 44_100)
++        val left = rms(pcm, 0, 6_000, 16_000)
++        val right = rms(pcm, 1, 6_000, 16_000)
++        val ratio = left / right
++        assertTrue(
++            "the bass moved between the ears: L=$left R=$right",
++            ratio > 0.85 && ratio < 1.15,
++        )
++    }
++
++    /** The same case for 8D: the low band stays put while the rest turns. */
++    @Test
++    fun eightDKeepsTheDeepBassCentred() {
++        val frames = 16_000
++        val pcm = centredTone(frames, 80.0)
++        engine(PanSpaceMode.EIGHT_D, 1f, rateHz = 1f).process(pcm, frames, 44_100)
++        val left = rms(pcm, 0, 6_000, 16_000)
++        val right = rms(pcm, 1, 6_000, 16_000)
++        val ratio = left / right
++        assertTrue(
++            "the bass moved between the ears: L=$left R=$right",
++            ratio > 0.85 && ratio < 1.15,
++        )
++    }
++
++    /** The room must still be heard after the sound stops, and it must last a while. */
++    @Test
++    fun roomTailOutlastsTheSound() {
++        val engine = engine(PanSpaceMode.EIGHT_D, 1f, rateHz = 0.02f)
++        engine.reverbEnabled = true
++        val burstFrames = 4_410
++        val burst = centredTone(burstFrames, 500.0)
++        engine.process(burst, burstFrames, 44_100)
++
++        val silenceFrames = 22_050
++        val tail = ShortArray(silenceFrames * 2)
++        engine.process(tail, silenceFrames, 44_100)
++        // A real room answers after the first delay, and keeps going for a moment.
++        val early = rms(tail, 0, 600, 3_000) + rms(tail, 1, 600, 3_000)
++        val late = rms(tail, 0, 8_000, 12_000) + rms(tail, 1, 8_000, 12_000)
++        assertTrue("no room tail came back: $early", early > 0.0)
++        assertTrue("the tail died at once: early=$early late=$late", late > early * 0.05)
++    }
++
++    /** The two balls must travel in opposite directions. */
++    @Test
++    fun sixteenDBallsTurnInOppositeDirections() {
++        val frames = 44_100
++        val engine = engine(PanSpaceMode.SIXTEEN_D, 1f, rateHz = 1f)
++
++        val voicePcm = centredTone(frames, 2_000.0)
++        engine.process(voicePcm, frames, 44_100)
++        val voiceEarly = rms(voicePcm, 1, 1_000, 3_000) - rms(voicePcm, 0, 1_000, 3_000)
++        val voiceLate = rms(voicePcm, 1, 20_000, 22_000) - rms(voicePcm, 0, 20_000, 22_000)
++
++        val bassEngine = engine(PanSpaceMode.SIXTEEN_D, 1f, rateHz = 1f)
++        val bassPcm = centredTone(frames, 10_000.0, amplitude = 3_000)
++        bassEngine.process(bassPcm, frames, 44_100)
++        val bassEarly = rms(bassPcm, 1, 1_000, 3_000) - rms(bassPcm, 0, 1_000, 3_000)
++        val bassLate = rms(bassPcm, 1, 20_000, 22_000) - rms(bassPcm, 0, 20_000, 22_000)
++
++        assertTrue("voice ball did not move right to left: $voiceEarly then $voiceLate", voiceEarly > 0.0 && voiceLate < voiceEarly)
++        assertTrue("rest ball did not start left: $bassEarly", bassEarly < 0.0)
++        assertTrue("rest ball did not move: $bassEarly then $bassLate", bassLate != bassEarly)
++    }
++
++    /** A ball in front must sound brighter than the same ball behind the head. */
++    @Test
++    fun theFrontPassSoundsBrighterThanTheBackPass() {
++        val frames = 44_100
++        val engine = engine(PanSpaceMode.EIGHT_D, 1f, rateHz = 1f)
++        val pcm = centredTone(frames, 3_200.0, amplitude = 6_000)
++        engine.process(pcm, frames, 44_100)
++        val front = rms(pcm, 0, 10_500, 11_500) + rms(pcm, 1, 10_500, 11_500)
++        val back = rms(pcm, 0, 32_500, 33_500) + rms(pcm, 1, 32_500, 33_500)
++        assertTrue("the front pass was not brighter: front=$front back=$back", front > back * 1.2)
++    }
++
++    /** The ball must feel closer in front of the face than behind the head. */
++    @Test
++    fun theFrontPassIsLouderThanTheBackPass() {
++        val frames = 44_100
++        val engine = engine(PanSpaceMode.EIGHT_D, 1f, rateHz = 1f)
++        val pcm = centredTone(frames, 1_000.0, amplitude = 6_000)
++        engine.process(pcm, frames, 44_100)
++        val front = rms(pcm, 0, 10_500, 11_500) + rms(pcm, 1, 10_500, 11_500)
++        val back = rms(pcm, 0, 32_500, 33_500) + rms(pcm, 1, 32_500, 33_500)
++        assertTrue("the front pass was not louder: front=$front back=$back", front > back * 1.1)
++    }
++
++    @Test
++    fun everyModeStaysInside16Bits() {
++        val modes = listOf(PanSpaceMode.CENTRE, PanSpaceMode.EIGHT_D, PanSpaceMode.SIXTEEN_D)
++        modes.forEach { mode ->
++            val frames = 4_096
++            val pcm = stereo(frames, { 32767 }, { -32768 })
++            engine(mode, 1f, rateHz = 2f).process(pcm, frames, 44_100)
++            repeat(frames * 2) { index ->
++                assertTrue("$mode overflowed at $index", pcm[index] in Short.MIN_VALUE..Short.MAX_VALUE)
++            }
++        }
++    }
++}
+diff --git a/app/src/test/kotlin/com/convx/music/playback/audio/PanSpaceStemPoolTest.kt b/app/src/test/kotlin/com/convx/music/playback/audio/PanSpaceStemPoolTest.kt
+new file mode 100644
+index 0000000..8f5a67f
+--- /dev/null
++++ b/app/src/test/kotlin/com/convx/music/playback/audio/PanSpaceStemPoolTest.kt
+@@ -0,0 +1,50 @@
++/**
++ * Convx Project (C) 2026
++ * Licensed under GPL-3.0 | See git history for contributors
++ */
++
++package com.convx.music.playback.audio
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Test
++
++class PanSpaceStemPoolTest {
++
++    private fun saved(vararg names: String) = { name: String -> name in names }
++
++    @Test
++    fun emptyPoolReturnsNull() {
++        assertNull(PanSpaceStemPool.pick(saved(), preferDemucs = false))
++        assertNull(PanSpaceStemPool.pick(saved(), preferDemucs = true))
++    }
++
++    @Test
++    fun partialStemSetIsNotReused() {
++        assertNull(PanSpaceStemPool.pick(saved("vocals"), preferDemucs = false))
++        assertNull(
++            PanSpaceStemPool.pick(saved("vocals", "drums", "bass"), preferDemucs = true),
++        )
++    }
++
++    @Test
++    fun fastStemsAreReusedForEitherMode() {
++        val pool = saved("vocals", "instrumental")
++        assertEquals(PanSpaceStemPool.fastStems, PanSpaceStemPool.pick(pool, preferDemucs = false))
++        assertEquals(PanSpaceStemPool.fastStems, PanSpaceStemPool.pick(pool, preferDemucs = true))
++    }
++
++    @Test
++    fun demucsStemsAreReusedForEitherMode() {
++        val pool = saved("drums", "bass", "other", "vocals")
++        assertEquals(PanSpaceStemPool.demucsStems, PanSpaceStemPool.pick(pool, preferDemucs = true))
++        assertEquals(PanSpaceStemPool.demucsStems, PanSpaceStemPool.pick(pool, preferDemucs = false))
++    }
++
++    @Test
++    fun preferDemucsPicksTheFourStemSetWhenBothExist() {
++        val pool = saved("vocals", "instrumental", "drums", "bass", "other")
++        assertEquals(PanSpaceStemPool.demucsStems, PanSpaceStemPool.pick(pool, preferDemucs = true))
++        assertEquals(PanSpaceStemPool.fastStems, PanSpaceStemPool.pick(pool, preferDemucs = false))
++    }
++}
