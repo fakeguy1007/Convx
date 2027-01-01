@@ -243,10 +243,10 @@ index dc35b91..8e4348c 100644
                                  djTail,
 diff --git a/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceAudioProcessor.kt b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceAudioProcessor.kt
 new file mode 100644
-index 0000000..76edf18
+index 0000000..dbad3a7
 --- /dev/null
 +++ b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceAudioProcessor.kt
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,283 @@
 +/**
 + * Convx Project (C) 2026
 + * Licensed under GPL-3.0 | See git history for contributors
@@ -256,6 +256,7 @@ index 0000000..76edf18
 +
 +import android.content.Context
 +import android.net.Uri
++import android.util.Log
 +import androidx.media3.common.C
 +import androidx.media3.common.audio.AudioProcessor
 +import androidx.media3.common.audio.BaseAudioProcessor
@@ -304,17 +305,16 @@ index 0000000..76edf18
 +    private var stemRestBlock = ShortArray(0)
 +    private var borrowedOutput = AudioProcessor.EMPTY_BUFFER
 +
-+    @Volatile
-+    private var trackSongId: String? = null
++    /** One immutable track snapshot, so the audio thread never mixes two songs. */
++    private data class TrackInfo(
++        val songId: String?,
++        val uri: Uri?,
++        val durationSeconds: Int,
++        val generation: Long,
++    )
 +
 +    @Volatile
-+    private var trackUri: Uri? = null
-+
-+    @Volatile
-+    private var trackDurationSeconds = 0
-+
-+    @Volatile
-+    private var trackGeneration = 0L
++    private var trackInfo = TrackInfo(null, null, 0, 0L)
 +
 +    @Volatile
 +    private var anchorPositionMs = 0L
@@ -336,17 +336,15 @@ index 0000000..76edf18
 +
 +    /** Sets the song whose stems the 16D mode should use. Called on the player thread. */
 +    fun setTrack(songId: String?, uri: Uri?, durationSeconds: Int) {
-+        if (songId != trackSongId) {
-+            trackSongId = songId
++        val previous = trackInfo
++        if (songId != previous.songId) {
 +            stemTrack = null
 +            requestedKey = null
 +            stemLoader?.cancel()
 +        }
-+        trackUri = uri
-+        trackDurationSeconds = durationSeconds
 +        anchorPositionMs = 0L
 +        anchorVersion++
-+        trackGeneration++
++        trackInfo = TrackInfo(songId, uri, durationSeconds, previous.generation + 1)
 +    }
 +
 +    /** Keeps the stem read position aligned with a seek or a track start. */
@@ -376,11 +374,11 @@ index 0000000..76edf18
 +        stemLoader?.cancel()
 +        stemTrack = null
 +        requestedKey = null
-+        trackSongId = null
-+        trackUri = null
++        val generation = trackInfo.generation
++        trackInfo = TrackInfo(null, null, 0, generation)
 +        anchorPositionMs = 0L
 +        anchorVersion++
-+        seenTrackGeneration = trackGeneration
++        seenTrackGeneration = generation
 +        seenAnchorVersion = anchorVersion
 +        streamStarted = false
 +        streamFramesProcessed = 0L
@@ -406,14 +404,15 @@ index 0000000..76edf18
 +            inputAudioFormat.channelCount != 2 || sampleRate <= 0
 +        ) {
 +            engine.reset()
++            releaseStems()
 +            borrowedOutput = inputBuffer.slice().order(ByteOrder.nativeOrder())
 +            inputBuffer.position(inputBuffer.limit())
 +            return
 +        }
 +
-+        val generation = trackGeneration
-+        if (generation != seenTrackGeneration) {
-+            seenTrackGeneration = generation
++        val info = trackInfo
++        if (info.generation != seenTrackGeneration) {
++            seenTrackGeneration = info.generation
 +            engine.reset()
 +            streamStarted = false
 +            streamFramesProcessed = 0L
@@ -429,29 +428,51 @@ index 0000000..76edf18
 +            streamFramesProcessed = 0L
 +            streamStarted = true
 +        }
-+        requestStemsIfNeeded(sampleRate)
 +
 +        val outputBuffer = replaceOutputBuffer(byteCount).order(ByteOrder.nativeOrder())
 +        val frameCount = byteCount / BYTES_PER_FRAME
 +        val sampleCount = frameCount * CHANNELS
 +        if (samples.size < sampleCount) samples = ShortArray(sampleCount)
++        val inputStart = inputBuffer.position()
 +        inputBuffer.order(ByteOrder.nativeOrder())
 +        repeat(sampleCount) { samples[it] = inputBuffer.short }
 +
-+        val absoluteFrame = streamBaseFrame + streamFramesProcessed
-+        val useStems = processWithStems(absoluteFrame, frameCount, sampleRate, sampleCount)
-+        if (!useStems) {
-+            engine.process(samples, frameCount, sampleRate)
++        var useStems = false
++        val processed = try {
++            requestStemsIfNeeded(info, sampleRate)
++            val absoluteFrame = streamBaseFrame + streamFramesProcessed
++            useStems = processWithStems(info, absoluteFrame, frameCount, sampleRate, sampleCount)
++            if (!useStems) {
++                engine.process(samples, frameCount, sampleRate)
++            }
++            true
++        } catch (error: Throwable) {
++            // An effect fault must never kill playback; pass this block through unchanged.
++            Log.w(TAG, "PanSpace processing failed; passing audio through", error)
++            engine.reset()
++            stemTrack = null
++            requestedKey = null
++            streamStarted = false
++            streamFramesProcessed = 0L
++            useStems = false
++            false
 +        }
-+        val outputSamples = if (useStems) stemVocalBlock else samples
-+        repeat(sampleCount) { outputBuffer.putShort(outputSamples[it]) }
-+        streamFramesProcessed += frameCount
-+        outputBuffer.put(inputBuffer)
-+        outputBuffer.flip()
++        if (processed) {
++            val outputSamples = if (useStems) stemVocalBlock else samples
++            repeat(sampleCount) { outputBuffer.putShort(outputSamples[it]) }
++            streamFramesProcessed += frameCount
++            outputBuffer.put(inputBuffer)
++            outputBuffer.flip()
++        } else {
++            inputBuffer.position(inputStart)
++            outputBuffer.put(inputBuffer)
++            outputBuffer.flip()
++        }
 +    }
 +
 +    /** Runs the 16D stem path when the saved stems cover this block; false falls back. */
 +    private fun processWithStems(
++        info: TrackInfo,
 +        absoluteFrame: Long,
 +        frameCount: Int,
 +        sampleRate: Int,
@@ -459,7 +480,7 @@ index 0000000..76edf18
 +    ): Boolean {
 +        if (mode != PanSpaceMode.SIXTEEN_D || stemMode == PanSpaceStemMode.OFF) return false
 +        val track = stemTrack ?: return false
-+        if (track.songId != trackSongId || track.sampleRate != sampleRate) return false
++        if (track.songId != info.songId || track.sampleRate != sampleRate) return false
 +        if (absoluteFrame < 0L || absoluteFrame + frameCount > track.frames) return false
 +        val sourceOffset = (absoluteFrame * CHANNELS).toInt()
 +        if (stemVocalBlock.size < sampleCount) stemVocalBlock = ShortArray(sampleCount)
@@ -470,23 +491,27 @@ index 0000000..76edf18
 +        return true
 +    }
 +
-+    private fun requestStemsIfNeeded(sampleRate: Int) {
++    private fun requestStemsIfNeeded(info: TrackInfo, sampleRate: Int) {
 +        val loader = stemLoader ?: return
 +        if (mode != PanSpaceMode.SIXTEEN_D || stemMode == PanSpaceStemMode.OFF) {
-+            if (stemTrack != null || requestedKey != null) {
-+                stemTrack = null
-+                requestedKey = null
-+                loader.clearCache()
-+            }
++            releaseStems()
 +            return
 +        }
-+        val songId = trackSongId ?: return
-+        val uri = trackUri ?: return
++        val songId = info.songId ?: return
++        val uri = info.uri ?: return
 +        val key = "$songId|$stemMode|$sampleRate"
 +        if (key == requestedKey) return
 +        requestedKey = key
-+        loader.request(songId, uri, trackDurationSeconds, stemMode, sampleRate) { loaded ->
++        loader.request(songId, uri, info.durationSeconds, stemMode, sampleRate) { loaded ->
 +            if (requestedKey == key) stemTrack = loaded
++        }
++    }
++
++    private fun releaseStems() {
++        if (stemTrack != null || requestedKey != null) {
++            stemTrack = null
++            requestedKey = null
++            stemLoader?.clearCache()
 +        }
 +    }
 +
@@ -500,13 +525,14 @@ index 0000000..76edf18
 +    override fun isEnded(): Boolean = super.isEnded() && !borrowedOutput.hasRemaining()
 +
 +    private companion object {
++        const val TAG = "ConvxPanSpace"
 +        const val BYTES_PER_FRAME = 4
 +        const val CHANNELS = 2
 +    }
 +}
 diff --git a/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceEngine.kt b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceEngine.kt
 new file mode 100644
-index 0000000..c3a6ac3
+index 0000000..dc23c4d
 --- /dev/null
 +++ b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceEngine.kt
 @@ -0,0 +1,1327 @@
@@ -1839,10 +1865,10 @@ index 0000000..c3a6ac3
 +}
 diff --git a/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceStemLoader.kt b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceStemLoader.kt
 new file mode 100644
-index 0000000..501eb48
+index 0000000..f56ddc7
 --- /dev/null
 +++ b/app/src/main/kotlin/com/convx/music/playback/audio/PanSpaceStemLoader.kt
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,500 @@
 +/**
 + * Convx Project (C) 2026
 + * Licensed under GPL-3.0 | See git history for contributors
@@ -1859,15 +1885,19 @@ index 0000000..501eb48
 +import com.convx.music.playback.smart.StemQuality
 +import com.convx.music.playback.smart.StemSeparator
 +import com.convx.music.playback.smart.StemStore
++import java.io.File
 +import java.io.RandomAccessFile
 +import java.nio.ByteBuffer
++import java.util.concurrent.ConcurrentHashMap
 +import java.util.concurrent.LinkedBlockingQueue
 +import java.util.concurrent.ThreadPoolExecutor
 +import java.util.concurrent.TimeUnit
 +import java.util.concurrent.atomic.AtomicInteger
 +import kotlin.math.abs
++import kotlin.math.ceil
 +import kotlin.math.max
 +import kotlin.math.roundToInt
++import kotlin.math.roundToLong
 +
 +/**
 + * The shared stem pool for 16D. It reads and writes the same files as automix
@@ -1877,6 +1907,9 @@ index 0000000..501eb48
 +object PanSpaceStemPool {
 +    val fastStems: List<String> = listOf("vocals", "instrumental")
 +    val demucsStems: List<String> = listOf("drums", "bass", "other", "vocals")
++
++    /** One lock per song, so two players never split the same song into the same files. */
++    private val splits = ConcurrentHashMap<String, Any>()
 +
 +    /**
 +     * Picks the stems present in the pool. Both the fast 2-stem set and the Demucs 4-stem
@@ -1911,11 +1944,15 @@ index 0000000..501eb48
 +    ): List<String>? {
 +        val preferDemucs = mode == PanSpaceStemMode.DEMUCS
 +        available(context, songId, preferDemucs)?.let { return it }
-+        val quality = if (preferDemucs) StemQuality.DEMUCS else StemQuality.FAST
-+        if (!StemSeparator.separate(context, songId, uri, durationSeconds, quality, isCurrent)) {
-+            return null
++        val lock = splits.computeIfAbsent(songId) { Any() }
++        synchronized(lock) {
++            available(context, songId, preferDemucs)?.let { return it }
++            val quality = if (preferDemucs) StemQuality.DEMUCS else StemQuality.FAST
++            if (!StemSeparator.separate(context, songId, uri, durationSeconds, quality, isCurrent)) {
++                return null
++            }
++            return available(context, songId, preferDemucs)
 +        }
-+        return available(context, songId, preferDemucs)
 +    }
 +}
 +
@@ -1970,29 +2007,35 @@ index 0000000..501eb48
 +    ) {
 +        val token = serial.incrementAndGet()
 +        val key = "$songId|$mode|$sampleRate"
-+        worker.execute {
-+            if (token != serial.get()) return@execute
-+            val cached = cachedTrack
-+            if (cached != null && cachedKey == key) {
-+                onReady(cached)
-+                return@execute
++        try {
++            worker.execute {
++                if (token != serial.get()) return@execute
++                val cached = cachedTrack
++                if (cached != null && cachedKey == key) {
++                    onReady(cached)
++                    return@execute
++                }
++                // Drop the last track before a new split so the old PCM arrays are freed in time.
++                cachedKey = null
++                cachedTrack = null
++                val isCurrent = { token == serial.get() }
++                val track = try {
++                    build(songId, uri, durationSeconds, mode, sampleRate, isCurrent)
++                } catch (error: Throwable) {
++                    Log.w(TAG, "16D stem load failed for $songId", error)
++                    null
++                }
++                if (token != serial.get()) return@execute
++                if (track != null) {
++                    cachedKey = key
++                    cachedTrack = track
++                }
++                onReady(track)
 +            }
-+            // Drop the last track before a new split so the old PCM arrays are freed in time.
-+            cachedKey = null
-+            cachedTrack = null
-+            val isCurrent = { token == serial.get() }
-+            val track = try {
-+                build(songId, uri, durationSeconds, mode, sampleRate, isCurrent)
-+            } catch (error: Throwable) {
-+                Log.w(TAG, "16D stem load failed for $songId", error)
-+                null
-+            }
-+            if (token != serial.get()) return@execute
-+            if (track != null) {
-+                cachedKey = key
-+                cachedTrack = track
-+            }
-+            onReady(track)
++        } catch (error: Throwable) {
++            // Never let a rejected or thread-starved request reach the audio thread.
++            Log.w(TAG, "16D stem worker rejected the load for $songId", error)
++            runCatching { onReady(null) }
 +        }
 +    }
 +
@@ -2007,142 +2050,172 @@ index 0000000..501eb48
 +        val names = PanSpaceStemPool.ensure(appContext, songId, uri, durationSeconds, mode, isCurrent)
 +            ?: return null
 +        if (!isCurrent()) return null
-+        val vocalPcm = decodeStemToShort(StemStore.vocals(appContext, songId), sampleRate, isCurrent)
++        val vocalFile = StemStore.vocals(appContext, songId)
++        val expectedFrames = expectedFrames(durationSeconds, vocalFile, sampleRate)
++        if (!fitsMemory(expectedFrames)) {
++            Log.i(TAG, "16D stems skipped for $songId: not enough heap for ${expectedFrames / sampleRate}s")
++            return null
++        }
++        val initialFrames = expectedFrames.coerceAtMost(Int.MAX_VALUE / 4L).toInt()
++        val vocal = decodeStemInto(vocalFile, sampleRate, isCurrent, null, add = false, initialFrames)
 +            ?: return null
 +        if (!isCurrent()) return null
-+        var restPcm: ShortArray? = null
++        var rest: StereoShortBuffer? = null
 +        for (name in names) {
 +            if (name == "vocals") continue
 +            if (!isCurrent()) return null
 +            val file = StemStore.stem(appContext, songId, name)
-+            restPcm = if (restPcm == null) {
-+                decodeStemToShort(file, sampleRate, isCurrent) ?: return null
++            rest = if (rest == null) {
++                decodeStemInto(file, sampleRate, isCurrent, null, add = false, initialFrames)
 +            } else {
-+                mixStemInto(file, restPcm, sampleRate, isCurrent) ?: return null
-+            }
++                decodeStemInto(file, sampleRate, isCurrent, rest, add = true, initialFrames = 0)
++            } ?: return null
 +        }
-+        val finalRest = restPcm ?: return null
-+        val frames = minOf(vocalPcm.size, finalRest.size) / 2
++        val finalRest = rest ?: return null
++        val frames = minOf(vocal.frames, finalRest.frames)
 +        if (frames <= 0) return null
 +        return PanSpaceStemTrack(
 +            songId = songId,
 +            sampleRate = sampleRate,
-+            vocals = vocalPcm,
-+            rest = finalRest,
++            vocals = vocal.data,
++            rest = finalRest.data,
 +        )
 +    }
 +
++    /** Estimated output frames, from the queue metadata or the saved stem's own container. */
++    private fun expectedFrames(durationSeconds: Int, vocalFile: File, sampleRate: Int): Long {
++        val seconds = if (durationSeconds > 0) {
++            durationSeconds.toDouble()
++        } else {
++            FileMediaDataSource.open(vocalFile)?.use { AudioDecoder.containerDurationSeconds(it) } ?: 0.0
++        }
++        if (!seconds.isFinite() || seconds <= 0.0) return 0L
++        return (seconds * sampleRate).roundToLong().coerceAtLeast(0L)
++    }
++
 +    /**
-+     * Decodes a single stem directly into interleaved 16-bit stereo PCM so we never hold
-+     * multiple full-song FloatArray copies in heap at the same time (avoids OOM on 384 MB
-+     * devices with 4-stem Demucs tracks).
++     * Refuses stem loads whose two full-song 16-bit tracks plus working buffers would eat
++     * most of the heap; the live band split is the safe fallback on small-memory devices.
 +     */
-+    private fun decodeStemToShort(
-+        file: java.io.File,
++    private fun fitsMemory(expectedFrames: Long): Boolean {
++        if (expectedFrames <= 0L) return true
++        val maxHeap = Runtime.getRuntime().maxMemory()
++        val needed = expectedFrames * BYTES_PER_FRAME + EXTRA_WORKING_BYTES
++        return needed <= (maxHeap * HEAP_FRACTION).toLong()
++    }
++
++    /**
++     * Decodes one stem into 16-bit stereo, resampling in bounded windows as chunks arrive.
++     * [add] mixes the stem into [target] with saturating addition instead of overwriting it.
++     */
++    private fun decodeStemInto(
++        file: File,
 +        targetRate: Int,
 +        isCurrent: () -> Boolean,
-+    ): ShortArray? {
++        target: StereoShortBuffer?,
++        add: Boolean,
++        initialFrames: Int,
++    ): StereoShortBuffer? {
 +        if (!file.exists()) return null
 +        val source = FileMediaDataSource.open(file) ?: return null
-+        val decoded = source.use {
-+            AudioDecoder.decodeRegionStereo(
-+                it,
-+                0.0,
-+                StemSeparator.MAX_SECONDS.toDouble(),
-+                isCurrent,
-+            )
-+        } ?: return null
-+        val pcm = decoded.first
-+        val startSeconds = decoded.second
-+        val inputRate = pcm.sampleRate
-+        if (inputRate <= 0.0) return null
-+        val left = if (abs(inputRate - targetRate) > 1.0) {
-+            resample(pcm.left, inputRate, targetRate.toDouble()) ?: return null
-+        } else {
-+            pcm.left
++        val out = target ?: StereoShortBuffer(initialFrames)
++        var padFrames = -1
++        var directFrames = 0
++        var resampler: PanSpaceStemResampler? = null
++        val ok = try {
++            source.use { src ->
++                val result = AudioDecoder.streamRegionStereo(
++                    src,
++                    0.0,
++                    StemSeparator.MAX_SECONDS.toDouble(),
++                    isCurrent,
++                ) { left, right, _, rate, chunkStartSeconds ->
++                    val frames = minOf(left.size, right.size)
++                    if (frames > 0) {
++                        if (padFrames < 0) {
++                            padFrames = if (chunkStartSeconds.isFinite()) {
++                                (chunkStartSeconds * targetRate).roundToInt().coerceAtLeast(0)
++                            } else {
++                                0
++                            }
++                            val inputRate = rate.roundToInt().coerceAtLeast(1)
++                            resampler = if (abs(rate - targetRate) > 1.0) {
++                                PanSpaceStemResampler(inputRate, targetRate) { l, r, from, until, startFrame ->
++                                    out.write(add, padFrames + startFrame, l, r, from, until)
++                                }
++                            } else {
++                                null
++                            }
++                        }
++                        val active = resampler
++                        if (active != null) {
++                            active.feed(left, right, frames)
++                        } else {
++                            out.write(add, padFrames + directFrames, left, right, 0, frames)
++                            directFrames += frames
++                        }
++                    }
++                }
++                if (result) resampler?.finish()
++                result
++            }
++        } catch (error: Throwable) {
++            Log.w(TAG, "Stem decode failed for ${file.name}", error)
++            false
 +        }
-+        val right = if (abs(inputRate - targetRate) > 1.0) {
-+            resample(pcm.right, inputRate, targetRate.toDouble()) ?: return null
-+        } else {
-+            pcm.right
-+        }
-+        val padFrames = (startSeconds * targetRate).roundToInt().coerceAtLeast(0)
-+        val bodyFrames = maxOf(left.size, right.size)
-+        val totalFrames = padFrames + bodyFrames
-+        if (totalFrames <= 0) return null
-+        val out = ShortArray(totalFrames * 2)
-+        for (frame in 0 until bodyFrames) {
-+            val dst = (padFrames + frame) * 2
-+            out[dst] = toPcm16(if (frame < left.size) left[frame] else 0f)
-+            out[dst + 1] = toPcm16(if (frame < right.size) right[frame] else 0f)
-+        }
++        if (!ok || padFrames < 0) return null
 +        return out
 +    }
 +
-+    /** Decodes [file] and mixes it in-place into [target] using saturating 16-bit addition. */
-+    private fun mixStemInto(
-+        file: java.io.File,
-+        target: ShortArray,
-+        targetRate: Int,
-+        isCurrent: () -> Boolean,
-+    ): ShortArray? {
-+        if (!file.exists()) return null
-+        val source = FileMediaDataSource.open(file) ?: return null
-+        val decoded = source.use {
-+            AudioDecoder.decodeRegionStereo(
-+                it,
-+                0.0,
-+                StemSeparator.MAX_SECONDS.toDouble(),
-+                isCurrent,
-+            )
-+        } ?: return null
-+        val pcm = decoded.first
-+        val startSeconds = decoded.second
-+        val inputRate = pcm.sampleRate
-+        if (inputRate <= 0.0) return null
-+        val left = if (abs(inputRate - targetRate) > 1.0) {
-+            resample(pcm.left, inputRate, targetRate.toDouble()) ?: return null
-+        } else {
-+            pcm.left
-+        }
-+        val right = if (abs(inputRate - targetRate) > 1.0) {
-+            resample(pcm.right, inputRate, targetRate.toDouble()) ?: return null
-+        } else {
-+            pcm.right
-+        }
-+        val padFrames = (startSeconds * targetRate).roundToInt().coerceAtLeast(0)
-+        val bodyFrames = maxOf(left.size, right.size)
-+        val neededSamples = (padFrames + bodyFrames) * 2
-+        val out = if (neededSamples > target.size) target.copyOf(neededSamples) else target
-+        for (frame in 0 until bodyFrames) {
-+            val dst = (padFrames + frame) * 2
-+            val addL = if (frame < left.size) toPcm16(left[frame]).toInt() else 0
-+            val addR = if (frame < right.size) toPcm16(right[frame]).toInt() else 0
-+            out[dst] = (out[dst].toInt() + addL).coerceIn(-32768, 32767).toShort()
-+            out[dst + 1] = (out[dst + 1].toInt() + addR).coerceIn(-32768, 32767).toShort()
-+        }
-+        return out
++    private fun toPcm16(sample: Float): Short {
++        if (!sample.isFinite()) return 0
++        return (sample.coerceIn(-1f, 1f) * 32768f).roundToInt().coerceIn(-32768, 32767).toShort()
 +    }
 +
-+    private fun resample(samples: FloatArray, inputRate: Double, outputRate: Double): FloatArray? {
-+        if (samples.isEmpty() || inputRate <= 0.0 || outputRate <= 0.0) return null
-+        MelSpectrogram.resample(samples, inputRate, outputRate)?.let { return it }
-+        val outputSize = max(1, (samples.size * outputRate / inputRate).roundToInt())
-+        val ratio = inputRate / outputRate
-+        val output = FloatArray(outputSize)
-+        for (index in 0 until outputSize) {
-+            val position = index * ratio
-+            val whole = position.toInt()
-+            val fraction = (position - whole).toFloat()
-+            val first = samples.getOrElse(whole) { 0f }
-+            val second = samples.getOrElse(whole + 1) { 0f }
-+            output[index] = first + (second - first) * fraction
-+        }
-+        return output
-+    }
++    /** Growable interleaved 16-bit stereo buffer, written at absolute frame positions. */
++    private inner class StereoShortBuffer(initialFrames: Int) {
++        var data = ShortArray(max(0, initialFrames).coerceAtMost(Int.MAX_VALUE / 4) * 2)
++        var frames = 0
++            private set
 +
-+    private fun toPcm16(sample: Float): Short =
-+        (sample.coerceIn(-1f, 1f) * 32768f).roundToInt().coerceIn(-32768, 32767).toShort()
++        private fun ensureFrames(needed: Int) {
++            val neededSamples = needed * 2
++            if (neededSamples <= data.size) return
++            var capacity = maxOf(data.size, 2048)
++            while (capacity < neededSamples) capacity = capacity shl 1
++            data = data.copyOf(capacity)
++        }
++
++        fun write(
++            add: Boolean,
++            startFrame: Int,
++            left: FloatArray,
++            right: FloatArray,
++            from: Int,
++            until: Int,
++        ) {
++            val count = until - from
++            if (count <= 0) return
++            ensureFrames(startFrame + count)
++            var dst = startFrame * 2
++            if (add) {
++                for (index in from until until) {
++                    data[dst] = (data[dst].toInt() + toPcm16(left[index]).toInt())
++                        .coerceIn(-32768, 32767).toShort()
++                    data[dst + 1] = (data[dst + 1].toInt() + toPcm16(right[index]).toInt())
++                        .coerceIn(-32768, 32767).toShort()
++                    dst += 2
++                }
++            } else {
++                for (index in from until until) {
++                    data[dst] = toPcm16(left[index])
++                    data[dst + 1] = toPcm16(right[index])
++                    dst += 2
++                }
++            }
++            if (startFrame + count > frames) frames = startFrame + count
++        }
++    }
 +
 +    private class FileMediaDataSource private constructor(
 +        private val file: RandomAccessFile,
@@ -2164,7 +2237,7 @@ index 0000000..501eb48
 +        }
 +
 +        companion object {
-+            fun open(file: java.io.File): FileMediaDataSource? = runCatching {
++            fun open(file: File): FileMediaDataSource? = runCatching {
 +                FileMediaDataSource(RandomAccessFile(file, "r"))
 +            }.getOrNull()
 +        }
@@ -2172,8 +2245,219 @@ index 0000000..501eb48
 +
 +    private companion object {
 +        const val TAG = "ConvxPanSpaceStems"
++        /** Two output stems (8 bytes/frame) plus a growth copy and chunk buffers. */
++        const val BYTES_PER_FRAME = 10L
++        const val EXTRA_WORKING_BYTES = 24L * 1024L * 1024L
++        const val HEAP_FRACTION = 0.45
 +    }
 +}
++
++/**
++ * Resamples stereo stem chunks to [outputRate] in bounded windows, so one long song never
++ * needs a full-length float copy or a single huge native call. Window starts are aligned
++ * to the exact rational output grid, so the chunks join without a drift or a click.
++ */
++internal class PanSpaceStemResampler(
++    inputRate: Int,
++    outputRate: Int,
++    private val emit: (left: FloatArray, right: FloatArray, from: Int, until: Int, startFrame: Int) -> Unit,
++) {
++    private val inputRate = inputRate.coerceAtLeast(1)
++    private val outputRate = outputRate.coerceAtLeast(1)
++    private val p: Int
++    private val q: Int
++    private val ratio: Double
++    private val marginOut: Int
++    private val marginIn: Int
++    private val windowIn: Int
++    private var left = FloatArray(0)
++    private var right = FloatArray(0)
++    private var count = 0
++    private var baseFrame = 0L
++
++    init {
++        val divisor = gcd(this.inputRate, this.outputRate)
++        p = this.outputRate / divisor
++        q = this.inputRate / divisor
++        ratio = this.outputRate.toDouble() / this.inputRate
++        // The windowed-sinc kernel spans 32 input samples at upsampling and more when downsampling.
++        val halfWidth = ZERO_CROSSINGS / minOf(1.0, ratio)
++        val wantedMargin = ceil(halfWidth).toInt() + 4
++        val marginSteps = ((wantedMargin + q - 1) / q).coerceAtLeast(1)
++        marginIn = marginSteps * q
++        marginOut = marginSteps * p
++        val target = maxOf(WINDOW_TARGET, 2L * marginIn + q)
++        val blocks = (target + q - 1) / q
++        windowIn = (blocks * q).coerceAtMost(Int.MAX_VALUE.toLong() / 4L).toInt()
++    }
++
++    fun feed(inLeft: FloatArray, inRight: FloatArray, frames: Int) {
++        if (frames <= 0) return
++        ensure(count + frames)
++        inLeft.copyInto(left, count, 0, frames)
++        inRight.copyInto(right, count, 0, frames)
++        count += frames
++        while (count >= windowIn) {
++            processWindow(windowIn, last = false)
++            val advance = windowIn - 2 * marginIn
++            val leftOver = count - advance
++            System.arraycopy(left, advance, left, 0, leftOver)
++            System.arraycopy(right, advance, right, 0, leftOver)
++            count = leftOver
++            baseFrame += advance
++        }
++    }
++
++    fun finish() {
++        if (count <= 0) return
++        processWindow(count, last = true)
++        count = 0
++    }
++
++    private fun ensure(size: Int) {
++        if (size <= left.size) return
++        var capacity = maxOf(1024, left.size)
++        while (capacity < size) capacity = capacity shl 1
++        left = left.copyOf(capacity)
++        right = right.copyOf(capacity)
++    }
++
++    private fun processWindow(len: Int, last: Boolean) {
++        val outLeft = resampleWindow(left.copyOf(len))
++        val outRight = resampleWindow(right.copyOf(len))
++        val total = minOf(outLeft.size, outRight.size)
++        if (total <= 0) return
++        val from = if (baseFrame == 0L) 0 else marginOut
++        val until = if (last) total else total - marginOut
++        if (until <= from) return
++        val startFrame = ((baseFrame / q) * p + from).toInt()
++        emit(outLeft, outRight, from, until, startFrame)
++    }
++
++    /** Resamples one window with the native sinc filter, or a linear fallback on the same grid. */
++    private fun resampleWindow(input: FloatArray): FloatArray {
++        MelSpectrogram.resample(input, inputRate.toDouble(), outputRate.toDouble())?.let { return it }
++        val size = (input.size.toDouble() * ratio).toInt()
++        if (size <= 0) return FloatArray(0)
++        val output = FloatArray(size)
++        val step = 1.0 / ratio
++        val last = input.size - 1
++        for (index in 0 until size) {
++            val position = index * step
++            val whole = position.toInt()
++            val fraction = (position - whole).toFloat()
++            val first = input[if (whole <= last) whole else last]
++            val second = input[if (whole + 1 <= last) whole + 1 else last]
++            output[index] = first + (second - first) * fraction
++        }
++        return output
++    }
++
++    private companion object {
++        const val ZERO_CROSSINGS = 32.0
++        const val WINDOW_TARGET = 262_144L
++    }
++}
++
++private fun gcd(a: Int, b: Int): Int {
++    var x = a
++    var y = b
++    while (y != 0) {
++        val t = x % y
++        x = y
++        y = t
++    }
++    return x.coerceAtLeast(1)
++}
+diff --git a/app/src/main/kotlin/com/convx/music/playback/smart/AudioDecoder.kt b/app/src/main/kotlin/com/convx/music/playback/smart/AudioDecoder.kt
+index dfabc2c..b212637 100644
+--- a/app/src/main/kotlin/com/convx/music/playback/smart/AudioDecoder.kt
++++ b/app/src/main/kotlin/com/convx/music/playback/smart/AudioDecoder.kt
+@@ -83,7 +83,7 @@ object AudioDecoder {
+         shouldContinue: () -> Boolean = { true },
+     ): Pair<Pcm, Double>? {
+         val chunks = ArrayList<FloatArray>()
+-        val decoded = decodeRaw(source, startSeconds, endSeconds, shouldContinue) { buffer, info, channels ->
++        val decoded = decodeRaw(source, startSeconds, endSeconds, shouldContinue) { buffer, info, channels, _ ->
+             chunks += toMono(buffer, info, channels)
+         } ?: return null
+         return Pcm(flatten(chunks), decoded.first) to decoded.second
+@@ -98,12 +98,41 @@ object AudioDecoder {
+     ): Pair<StereoPcm, Double>? {
+         val left = ArrayList<FloatArray>()
+         val right = ArrayList<FloatArray>()
+-        val decoded = decodeRaw(source, startSeconds, endSeconds, shouldContinue) { buffer, info, channels ->
++        val decoded = decodeRaw(source, startSeconds, endSeconds, shouldContinue) { buffer, info, channels, _ ->
+             toStereo(buffer, info, channels, left, right)
+         } ?: return null
+         return StereoPcm(flatten(left), flatten(right), decoded.first) to decoded.second
+     }
+ 
++    /**
++     * Streams stereo PCM chunks at the container's own sample rate, without joining them
++     * into one full-length array. Returns false on failure, cancel, or when nothing was
++     * decoded. [onChunk] receives the chunk's first presentation time in seconds.
++     */
++    fun streamRegionStereo(
++        source: MediaDataSource,
++        startSeconds: Double,
++        endSeconds: Double,
++        shouldContinue: () -> Boolean = { true },
++        onChunk: (FloatArray, FloatArray, Int, Double, Double) -> Unit,
++    ): Boolean {
++        val left = ArrayList<FloatArray>(1)
++        val right = ArrayList<FloatArray>(1)
++        var sawChunk = false
++        decodeRaw(source, startSeconds, endSeconds, shouldContinue) { buffer, info, channels, sampleRate ->
++            left.clear()
++            right.clear()
++            toStereo(buffer, info, channels, left, right)
++            val chunkLeft = left.firstOrNull() ?: return@decodeRaw
++            val chunkRight = right.firstOrNull() ?: return@decodeRaw
++            if (chunkLeft.isNotEmpty() && chunkRight.isNotEmpty()) {
++                sawChunk = true
++                onChunk(chunkLeft, chunkRight, channels, sampleRate, info.presentationTimeUs / 1_000_000.0)
++            }
++        } ?: return false
++        return sawChunk
++    }
++
+     /** Concatenates the decoded chunks into one contiguous buffer. */
+     private fun flatten(chunks: List<FloatArray>): FloatArray {
+         val samples = FloatArray(chunks.sumOf { it.size })
+@@ -128,7 +157,7 @@ object AudioDecoder {
+         startSeconds: Double,
+         endSeconds: Double,
+         shouldContinue: () -> Boolean,
+-        onBuffer: (ByteBuffer, MediaCodec.BufferInfo, Int) -> Unit,
++        onBuffer: (ByteBuffer, MediaCodec.BufferInfo, Int, Double) -> Unit,
+     ): Pair<Double, Double>? {
+         if (endSeconds <= startSeconds) return null
+         val extractor = MediaExtractor()
+@@ -206,7 +235,7 @@ object AudioDecoder {
+                                 sawFirstSample = true
+                             }
+                             codec.getOutputBuffer(outputIndex)?.let { output ->
+-                                onBuffer(output, bufferInfo, outputChannels)
++                                onBuffer(output, bufferInfo, outputChannels, outputRate.toDouble())
+                             }
+                             if (bufferInfo.presentationTimeUs > endUs) outputDone = true
+                         }
+diff --git a/app/src/main/kotlin/com/convx/music/ui/player/Player_v2.kt b/app/src/main/kotlin/com/convx/music/ui/player/Player_v2.kt
+index 6aa49eb..6cf407d 100644
+--- a/app/src/main/kotlin/com/convx/music/ui/player/Player_v2.kt
++++ b/app/src/main/kotlin/com/convx/music/ui/player/Player_v2.kt
+@@ -1955,7 +1955,9 @@ private fun V2SeekSection(
+                 trackHeight = trackHeight,
+                 colors = PlayerSliderColors.getSliderColors(
+                     activeColor = activeColor,
+-                    inactiveAlpha = if (additiveChrome) 0.05f else 0.3f,
++                    // Additive chrome at 0.05 all but vanished over lit artwork; 0.3 keeps the
++                    // unplayed half readable there and still stays a hairline on dark art.
++                    inactiveAlpha = 0.3f,
+                 ),
+                 modifier = Modifier.flamingoChrome(additiveChrome).graphicsLayer {
+                     if (additiveChrome) alpha = 0.45f
 diff --git a/app/src/main/kotlin/com/convx/music/ui/screens/equalizer/axion/AxionEqScreen.kt b/app/src/main/kotlin/com/convx/music/ui/screens/equalizer/axion/AxionEqScreen.kt
 index 5d2e2ba..8b7cbba 100644
 --- a/app/src/main/kotlin/com/convx/music/ui/screens/equalizer/axion/AxionEqScreen.kt
@@ -2427,7 +2711,7 @@ index 5d2e2ba..8b7cbba 100644
  private fun SimpleEqMode(
      bandGains: FloatArray,
 diff --git a/app/src/main/res/values/convx_strings.xml b/app/src/main/res/values/convx_strings.xml
-index a45a24f..af19812 100644
+index a45a24f..6626538 100644
 --- a/app/src/main/res/values/convx_strings.xml
 +++ b/app/src/main/res/values/convx_strings.xml
 @@ -469,6 +469,29 @@
@@ -2913,5 +3197,106 @@ index 0000000..8f5a67f
 +        val pool = saved("vocals", "instrumental", "drums", "bass", "other")
 +        assertEquals(PanSpaceStemPool.demucsStems, PanSpaceStemPool.pick(pool, preferDemucs = true))
 +        assertEquals(PanSpaceStemPool.fastStems, PanSpaceStemPool.pick(pool, preferDemucs = false))
++    }
++}
+diff --git a/app/src/test/kotlin/com/convx/music/playback/audio/PanSpaceStemResamplerTest.kt b/app/src/test/kotlin/com/convx/music/playback/audio/PanSpaceStemResamplerTest.kt
+new file mode 100644
+index 0000000..9c949ec
+--- /dev/null
++++ b/app/src/test/kotlin/com/convx/music/playback/audio/PanSpaceStemResamplerTest.kt
+@@ -0,0 +1,95 @@
++/**
++ * Convx Project (C) 2026
++ * Licensed under GPL-3.0 | See git history for contributors
++ */
++
++package com.convx.music.playback.audio
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import kotlin.math.PI
++import kotlin.math.abs
++import kotlin.math.sin
++
++class PanSpaceStemResamplerTest {
++
++    /** Linear resampling of the whole signal, the grid every window must match. */
++    private fun wholeLinear(input: FloatArray, inputRate: Int, outputRate: Int): FloatArray {
++        val ratio = outputRate.toDouble() / inputRate
++        val size = (input.size * ratio).toInt()
++        val output = FloatArray(size)
++        val step = 1.0 / ratio
++        val last = input.size - 1
++        for (index in 0 until size) {
++            val position = index * step
++            val whole = position.toInt()
++            val fraction = (position - whole).toFloat()
++            val first = input[if (whole <= last) whole else last]
++            val second = input[if (whole + 1 <= last) whole + 1 else last]
++            output[index] = first + (second - first) * fraction
++        }
++        return output
++    }
++
++    private fun checkChunked(inputRate: Int, outputRate: Int, frames: Int, chunk: Int) {
++        val left = FloatArray(frames) { (sin(2.0 * PI * 440.0 * it / inputRate) * 0.5).toFloat() }
++        val right = FloatArray(frames) { (sin(2.0 * PI * 660.0 * it / inputRate) * 0.5).toFloat() }
++        val outLeft = ArrayList<Float>()
++        val outRight = ArrayList<Float>()
++        val resampler = PanSpaceStemResampler(inputRate, outputRate) { l, r, from, until, _ ->
++            for (index in from until until) {
++                outLeft += l[index]
++                outRight += r[index]
++            }
++        }
++        var offset = 0
++        while (offset < frames) {
++            val count = minOf(chunk, frames - offset)
++            resampler.feed(
++                left.copyOfRange(offset, offset + count),
++                right.copyOfRange(offset, offset + count),
++                count,
++            )
++            offset += count
++        }
++        resampler.finish()
++
++        val expectedLeft = wholeLinear(left, inputRate, outputRate)
++        val expectedRight = wholeLinear(right, inputRate, outputRate)
++        assertEquals("left length for $inputRate->$outputRate", expectedLeft.size, outLeft.size)
++        assertEquals("right length for $inputRate->$outputRate", expectedRight.size, outRight.size)
++        for (index in expectedLeft.indices) {
++            assertTrue(
++                "left sample $index drifted at $inputRate->$outputRate",
++                abs(outLeft[index] - expectedLeft[index]) < 1e-4f,
++            )
++            assertTrue(
++                "right sample $index drifted at $inputRate->$outputRate",
++                abs(outRight[index] - expectedRight[index]) < 1e-4f,
++            )
++        }
++    }
++
++    @Test
++    fun chunkedUpsamplingMatchesTheWholeSignal() {
++        checkChunked(inputRate = 44_100, outputRate = 48_000, frames = 300_000, chunk = 12_345)
++    }
++
++    @Test
++    fun chunkedDownsamplingMatchesTheWholeSignal() {
++        checkChunked(inputRate = 48_000, outputRate = 22_050, frames = 300_000, chunk = 9_999)
++    }
++
++    @Test
++    fun shortInputIsNotDropped() {
++        val frames = 500
++        val left = FloatArray(frames) { it.toFloat() / frames }
++        val right = FloatArray(frames) { it.toFloat() / frames }
++        var count = 0
++        val resampler = PanSpaceStemResampler(44_100, 48_000) { _, _, from, until, _ -> count += until - from }
++        resampler.feed(left, right, frames)
++        resampler.finish()
++        assertTrue("no output for a short stem: $count", count > 0)
 +    }
 +}
